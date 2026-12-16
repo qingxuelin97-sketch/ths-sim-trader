@@ -1,0 +1,226 @@
+"""A-share exchange rules used by the simulator (prices are integer cents)."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Optional
+
+from . import evidence as ev
+
+BUY, SELL = 1, -1
+
+# --- boards ---------------------------------------------------------------
+
+LIMIT_PCT = {"MAIN": 0.10, "ST": 0.10, "STAR": 0.20, "CHINEXT": 0.20, "BSE": 0.30}
+BOARD_CN = {"MAIN": "主板", "ST": "风险警示", "STAR": "科创板", "CHINEXT": "创业板", "BSE": "北交所"}
+
+
+def classify(symbol: str, name: str = "") -> tuple[str, str]:
+    """Return (exchange, board) for a normalised symbol such as 'sh600519'."""
+    ex = symbol[:2].upper()
+    code = symbol[2:]
+    if ex == "BJ" or code.startswith(("43", "83", "87", "88", "92")):
+        return "BJ", "BSE"
+    if code.startswith(("688", "689")):
+        return "SH", "STAR"
+    if code.startswith(("300", "301")):
+        return "SZ", "CHINEXT"
+    if "ST" in name.upper():
+        return ex, "ST"
+    return ex, "MAIN"
+
+
+def normalize_symbol(raw: str) -> str:
+    s = raw.strip().lower()
+    if s[:2] in ("sh", "sz", "bj") and len(s) == 8 and s[2:].isdigit():
+        return s
+    digits = "".join(ch for ch in s if ch.isdigit())
+    if len(digits) != 6:
+        raise ValueError(f"无效的A股代码: {raw}")
+    if digits.startswith(("6", "9")):
+        return "sh" + digits
+    if digits.startswith(("4", "8")):
+        return "bj" + digits
+    return "sz" + digits
+
+
+def _round_cents(x: Decimal) -> int:
+    return int((x * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def price_limits(prev_close_c: int, board: str) -> tuple[int, int]:
+    """(跌停, 涨停) in cents, half-up rounding as the exchanges do."""
+    pc = Decimal(prev_close_c) / 100
+    pct = Decimal(str(LIMIT_PCT[board]))
+    up = _round_cents(pc * (1 + pct))
+    dn = max(1, _round_cents(pc * (1 - pct)))
+    return dn, up
+
+
+def pump_move_threshold(board: str) -> float:
+    """拉抬打压 3 分钟涨跌幅阈值，按涨跌幅比例由科创板 4% 折算（见 evidence）。"""
+    return ev.PUMP_MOVE_STAR * LIMIT_PCT[board] / LIMIT_PCT["STAR"]
+
+
+def close_auction_move_threshold(board: str) -> float:
+    return ev.CLOSE_AUCTION_MOVE_STAR * LIMIT_PCT[board] / LIMIT_PCT["STAR"]
+
+
+def open_auction_move_threshold(board: str) -> float:
+    return ev.OPEN_AUCTION_MOVE_STAR * LIMIT_PCT[board] / LIMIT_PCT["STAR"]
+
+
+# --- price cage (有效申报价格范围) -------------------------------------------
+
+def price_cage(side: int, board: str, best_bid: Optional[int], best_ask: Optional[int],
+               last: Optional[int], prev_close: int) -> tuple[int, int]:
+    """Return allowed [lo, hi] (cents) for a limit order in continuous trading.
+
+    主板/创业板/科创板：买入价 ≤ max(基准价×102%, 基准价+10 个最小变动单位)，
+    基准价依次取卖一、买一、最新价、前收；卖出对称（98%、-10 个单位）。
+    北交所使用 ±5%（同样含 10 个最小变动单位的放宽）。
+    """
+    pct = Decimal("0.05") if board == "BSE" else Decimal("0.02")
+    if side == BUY:
+        bench = best_ask or best_bid or last or prev_close
+        hi = max(_round_cents(Decimal(bench) / 100 * (1 + pct)), bench + 10)
+        return 1, hi
+    bench = best_bid or best_ask or last or prev_close
+    lo = min(_round_cents(Decimal(bench) / 100 * (1 - pct)), bench - 10)
+    return max(1, lo), 10 ** 12
+
+
+# --- lots -----------------------------------------------------------------
+
+def max_order_qty(board: str, exchange: str, is_market: bool) -> int:
+    if board == "STAR":
+        return 50_000 if is_market else 100_000
+    if board == "CHINEXT":
+        return 150_000 if is_market else 300_000
+    return 1_000_000
+
+
+def validate_qty(board: str, exchange: str, side: int, qty: int, sellable: int,
+                 is_market: bool) -> Optional[str]:
+    """Return an error message or None.  Mirrors the lot rules of each board."""
+    if qty <= 0:
+        return "委托数量必须大于0"
+    if qty > max_order_qty(board, exchange, is_market):
+        return f"单笔申报超过上限 {max_order_qty(board, exchange, is_market)} 股"
+    if side == BUY:
+        if board == "STAR":
+            if qty < 200:
+                return "科创板单笔买入不得少于200股（超出部分可按1股递增）"
+            return None
+        if board == "BSE":
+            if qty < 100:
+                return "北交所单笔买入不得少于100股（超出部分可按1股递增）"
+            return None
+        if qty % 100:
+            return "买入数量必须为100股的整数倍"
+        return None
+    # sell
+    if qty > sellable:
+        return f"可卖数量不足（可卖 {sellable} 股，当日买入次日方可卖出）"
+    min_lot = 200 if board == "STAR" else 100
+    if board in ("STAR", "BSE"):
+        if qty < min_lot and qty != sellable:
+            return f"单笔卖出不得少于{min_lot}股（余额不足时须一次性卖出）"
+        return None
+    # 主板/创业板：100 股整数倍；不足 100 股的零股部分须一次性卖出
+    if qty % 100 and qty % 100 != sellable % 100:
+        return "卖出数量须为100股整数倍，零股须一次性卖出"
+    return None
+
+
+# --- order types ----------------------------------------------------------
+
+ORDER_TYPES = {
+    "LIMIT": "限价委托",
+    "CP_BEST": "对手方最优价格",
+    "OWN_BEST": "本方最优价格",
+    "IOC": "即时成交剩余撤销",
+    "B5_IOC": "最优五档即时成交剩余撤销",
+    "B5_TL": "最优五档即时成交剩余转限价",
+    "FOK": "全额成交或撤销",
+}
+
+
+def allowed_order_types(exchange: str) -> list[str]:
+    if exchange == "SH":
+        return ["LIMIT", "CP_BEST", "OWN_BEST", "B5_IOC", "B5_TL"]
+    if exchange == "SZ":
+        return ["LIMIT", "CP_BEST", "OWN_BEST", "IOC", "B5_IOC", "FOK"]
+    return ["LIMIT", "CP_BEST", "OWN_BEST", "B5_IOC", "B5_TL"]
+
+
+# --- fees -----------------------------------------------------------------
+
+@dataclass
+class Fees:
+    commission_rate: float = 0.00025
+    commission_min: float = 5.0
+    stamp_rate_sell: float = 0.0005      # 2023-08-28 起减半征收
+    transfer_rate: float = 0.00001       # 过户费 十万分之一（双向）
+
+    def calc(self, side: int, amount: float) -> tuple[float, float, float]:
+        comm = max(self.commission_min, round(amount * self.commission_rate, 2)) if amount > 0 else 0.0
+        stamp = round(amount * self.stamp_rate_sell, 2) if side == SELL else 0.0
+        transfer = round(amount * self.transfer_rate, 2)
+        return comm, stamp, transfer
+
+
+# --- sessions (seconds from 09:15:00) ---------------------------------------
+
+T_0915 = 0
+T_0920 = 5 * 60
+T_0925 = 10 * 60
+T_0930 = 15 * 60
+T_1130 = T_0930 + 120 * 60
+T_1300 = T_1130            # lunch break is skipped on the sim clock
+T_1457 = T_1300 + 117 * 60
+T_1500 = T_1457 + 3 * 60
+DAY_END = T_1500
+
+
+def phase(t: float) -> str:
+    if t < T_0920:
+        return "OPEN_AUCTION"           # 可申报、可撤单
+    if t < T_0925:
+        return "OPEN_AUCTION_NC"        # 可申报、不可撤单
+    if t < T_0930:
+        return "PRE_OPEN"               # 9:25-9:30 交易所不处理申报（券商代为排队）
+    if t < T_1457:
+        return "CONTINUOUS"
+    if t < T_1500:
+        return "CLOSE_AUCTION"          # 可申报、不可撤单
+    return "CLOSED"
+
+
+PHASE_CN = {
+    "OPEN_AUCTION": "集合竞价", "OPEN_AUCTION_NC": "集合竞价(不可撤)", "PRE_OPEN": "竞价结束待开盘",
+    "CONTINUOUS": "连续竞价", "CLOSE_AUCTION": "收盘集合竞价", "CLOSED": "已收盘",
+}
+
+
+def clock_str(t: float) -> str:
+    """Wall-clock string for sim seconds since 09:15 (lunch break skipped)."""
+    t = max(0.0, min(t, DAY_END))
+    if t < T_1130:
+        base = 9 * 3600 + 15 * 60 + t
+    else:
+        base = 13 * 3600 + (t - T_1300)
+    s = int(base)
+    return f"{s // 3600:02d}:{(s % 3600) // 60:02d}:{s % 60:02d}"
+
+
+def minute_index(t: float) -> int:
+    """Index into the 241-point THS 分时 axis.
+
+    0 = 09:30 (opening auction print), 1 = 09:31 bar (09:30:00-09:30:59), …,
+    120 = 11:30, 121 = 13:01, …, 240 = 15:00 (includes the closing auction).
+    """
+    if t < T_0930:
+        return 0
+    m = int((t - T_0930) // 60) + 1
+    return max(0, min(240, m))

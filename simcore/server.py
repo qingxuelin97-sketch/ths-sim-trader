@@ -1,0 +1,238 @@
+"""FastAPI server: REST + WebSocket for the THS-style terminal and for model/agent trading."""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import rules as R
+from . import views as V
+from .engine import SimEngine
+
+STATIC = Path(__file__).resolve().parent / "static"
+
+
+class OrderReq(BaseModel):
+    symbol: str
+    side: str                      # BUY / SELL
+    type: str = "LIMIT"            # LIMIT / CP_BEST / OWN_BEST / IOC / B5_IOC / B5_TL / FOK
+    price: Optional[float] = None
+    qty: int
+
+
+class CancelReq(BaseModel):
+    oid: int
+
+
+class CancelAllReq(BaseModel):
+    symbol: Optional[str] = None
+
+
+class ControlReq(BaseModel):
+    action: str                    # pause / resume / speed / next_day / auto_next_day / reset_account / run_to_close
+    value: Optional[float] = None
+
+
+def create_app(engine: Optional[SimEngine] = None, run_loop: bool = True) -> FastAPI:
+    app = FastAPI(title="THS-Sim v2 · A股高拟真模拟交易", version="2.0.0")
+    state: dict[str, Any] = {"eng": engine}
+    clients: dict[WebSocket, dict[str, Any]] = {}
+
+    def eng() -> SimEngine:
+        e = state["eng"]
+        if e is None:
+            e = SimEngine()
+            state["eng"] = e
+        return e
+
+    def sym_or_404(sym: str) -> str:
+        try:
+            s = R.normalize_symbol(sym)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        if s not in eng().markets:
+            raise HTTPException(404, "该股票不在模拟股票池中")
+        return s
+
+    async def loop() -> None:
+        last = time.perf_counter()
+        last_push = 0.0
+        while True:
+            await asyncio.sleep(0.1)
+            now = time.perf_counter()
+            dt = min(1.0, now - last)
+            last = now
+            try:
+                eng().tick_realtime(dt)
+            except Exception as exc:          # keep serving even if a step fails
+                print("engine error:", repr(exc))
+            if now - last_push >= 0.5 and clients:
+                last_push = now
+                await push_all()
+
+    async def push_all() -> None:
+        e = eng()
+        st = V.status(e)
+        dead = []
+        for ws, sub in list(clients.items()):
+            try:
+                sym = sub.get("symbol") or next(iter(e.markets))
+                msg = {"type": "frame", "status": st, "quote": V.quote(e, sym, 10), "ticks": V.ticks(e, sym, 30),
+                       "minute_tail": V.minute(e, sym)["points"][-3:], "account": V.account(e),
+                       "list": V.stock_list(e), "events": list(e.user_events)[-10:]}
+                await ws.send_text(json.dumps(msg, ensure_ascii=False))
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            clients.pop(ws, None)
+
+    @app.on_event("startup")
+    async def _startup() -> None:
+        eng()
+        if run_loop:
+            app.state.loop_task = asyncio.create_task(loop())
+
+    @app.on_event("shutdown")
+    async def _shutdown() -> None:
+        e = state["eng"]
+        if e is not None:
+            e.save()
+
+    # ------------------------------------------------------------------ market
+    @app.get("/api/status")
+    async def api_status() -> dict:
+        return V.status(eng())
+
+    @app.get("/api/stocks")
+    async def api_stocks() -> list:
+        return V.stock_list(eng())
+
+    @app.get("/api/quote/{sym}")
+    async def api_quote(sym: str) -> dict:
+        return V.quote(eng(), sym_or_404(sym), 5)
+
+    @app.get("/api/book/{sym}")
+    async def api_book(sym: str) -> dict:
+        return V.book_l2(eng(), sym_or_404(sym))
+
+    @app.get("/api/ticks/{sym}")
+    async def api_ticks(sym: str, n: int = 100) -> list:
+        return V.ticks(eng(), sym_or_404(sym), max(1, min(1000, n)))
+
+    @app.get("/api/minute/{sym}")
+    async def api_minute(sym: str) -> dict:
+        return V.minute(eng(), sym_or_404(sym))
+
+    @app.get("/api/kline/{sym}")
+    async def api_kline(sym: str, limit: int = 300) -> list:
+        return V.kline(eng(), sym_or_404(sym), max(10, min(1000, limit)))
+
+    @app.get("/api/flow/{sym}")
+    async def api_flow(sym: str) -> dict:
+        return V.flow(eng(), sym_or_404(sym))
+
+    @app.get("/api/news")
+    async def api_news(symbol: Optional[str] = None) -> list:
+        return V.news(eng(), sym_or_404(symbol) if symbol else None)
+
+    @app.get("/api/regulation")
+    async def api_regulation() -> dict:
+        return V.regulation(eng())
+
+    # ----------------------------------------------------------------- trading
+    @app.get("/api/account")
+    async def api_account() -> dict:
+        return V.account(eng())
+
+    @app.get("/api/orders")
+    async def api_orders(all: bool = False) -> list:
+        return V.orders(eng(), today_only=not all)
+
+    @app.get("/api/fills")
+    async def api_fills() -> list:
+        return list(reversed(eng().user_fills[-300:]))
+
+    @app.post("/api/order")
+    async def api_order(req: OrderReq) -> JSONResponse:
+        r = eng().place_order(req.symbol, req.side, req.type, req.price, req.qty)
+        return JSONResponse(r, status_code=200 if r.get("ok") else 400)
+
+    @app.post("/api/cancel")
+    async def api_cancel(req: CancelReq) -> JSONResponse:
+        r = eng().cancel_order(req.oid)
+        return JSONResponse(r, status_code=200 if r.get("ok") else 400)
+
+    @app.post("/api/cancel_all")
+    async def api_cancel_all(req: CancelAllReq) -> dict:
+        e = eng()
+        n = 0
+        for o in list(e.user_orders.values()):
+            if o["status"] in ("已报", "部成", "暂存") and (req.symbol is None or o["symbol"] == req.symbol):
+                if e.cancel_order(o["oid"]).get("ok"):
+                    n += 1
+        return {"ok": True, "cancelled": n}
+
+    @app.post("/api/control")
+    async def api_control(req: ControlReq) -> dict:
+        e = eng()
+        a = req.action
+        if a == "pause":
+            e.paused = True
+        elif a == "resume":
+            e.paused = False
+        elif a == "speed":
+            e.speed = max(0.25, min(60.0, float(req.value or 1.0)))
+        elif a == "next_day":
+            e.next_day()
+        elif a == "run_to_close":
+            e.run_until(R.DAY_END)
+        elif a == "auto_next_day":
+            e.auto_next_day = bool(req.value)
+        elif a == "reset_account":
+            e.reset()
+            state["eng"] = SimEngine(load_state=False)
+        else:
+            raise HTTPException(400, "未知操作")
+        return V.status(state["eng"])
+
+    # ------------------------------------------------------------- websocket
+    @app.websocket("/ws")
+    async def ws_endpoint(ws: WebSocket) -> None:
+        await ws.accept()
+        clients[ws] = {"symbol": None}
+        try:
+            while True:
+                txt = await ws.receive_text()
+                try:
+                    msg = json.loads(txt)
+                except ValueError:
+                    continue
+                if "sub" in msg:
+                    try:
+                        clients[ws]["symbol"] = sym_or_404(msg["sub"])
+                    except HTTPException:
+                        pass
+        except WebSocketDisconnect:
+            clients.pop(ws, None)
+        except Exception:
+            clients.pop(ws, None)
+
+    # ----------------------------------------------------------------- static
+    if STATIC.exists():
+        app.mount("/assets", StaticFiles(directory=STATIC / "assets"), name="assets") if (STATIC / "assets").exists() else None
+
+        @app.get("/")
+        async def index() -> FileResponse:
+            return FileResponse(STATIC / "index.html")
+
+    return app
+
+
+app = create_app()

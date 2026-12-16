@@ -6,3 +6,8 @@ __pycache__/
 dist/
 build/
 .env
+
+# THS-Sim v2 local state / build tooling
+data/v2_state.json
+data/v2_state.tmp
+web/node_modules/

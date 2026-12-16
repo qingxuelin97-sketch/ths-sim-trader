@@ -1,0 +1,678 @@
+"""One simulated stock: order entry, matching, settlement, latent impact state.
+
+Price formation (see evidence.py for the literature):
+
+* Prices are made only by orders in the book.  Aggressive orders walk the book
+  (mechanical impact); liquidity providers then re-quote around a *quote
+  centre*
+
+      centre = exp(belief) · (1 + Y·σ·sign(S)·sqrt(|S| / V))
+
+  where S is the exponentially-forgotten signed aggressive volume (latent
+  liquidity is consumed, [DONIER-2015]) — a metaorder of size Q therefore moves
+  the centre by ≈ Y·σ·sqrt(Q/V) (square-root law, [TOTH-2011]).
+* `belief` (consensus value) absorbs displaced prices at a slow rate, so part
+  of any impact becomes permanent ([BACRY-2015]); public news and the market
+  factor move it directly; private information reaches it only through trades.
+* Limit orders and cancellations never feed S.  They matter through what they
+  do to the visible book: price-improving orders and level-emptying cancels move
+  the best quotes (as in [EBK-2012]); queue changes shift the micro-price that
+  quants quote around ([STOIKOV-2018]) and the imbalance they trade on
+  ([GB-2016]) — a bounded, saturating and depth-dependent effect ([CKS-2014]).
+  Orders outside the visible 5 levels are invisible to that logic.
+"""
+from __future__ import annotations
+
+import math
+import random
+from collections import deque
+from typing import TYPE_CHECKING, Any, Optional
+
+from . import evidence as ev
+from . import rules as R
+from .book import BUY, SELL, Fill, LimitOrderBook, Order
+from .universe import StockSpec
+
+if TYPE_CHECKING:
+    from .agents import Agent
+    from .engine import SimEngine
+
+CLASSES = ("R", "Q", "I", "H", "U")
+CLASS_CN = {"R": "散户", "Q": "量化", "I": "机构", "H": "游资", "U": "本账户"}
+
+
+def size_bucket(amount: float) -> str:
+    if amount < ev.SMALL_ORDER_MAX:
+        return "small"
+    if amount < ev.MEDIUM_ORDER_MAX:
+        return "medium"
+    if amount < ev.LARGE_ORDER_MAX:
+        return "large"
+    return "super"
+
+
+class StockMarket:
+    def __init__(self, spec: StockSpec, engine: "SimEngine", seed: int) -> None:
+        self.spec = spec
+        self.sym = spec.symbol
+        self.eng = engine
+        self.rng = random.Random(seed)
+        self.book = LimitOrderBook()
+        self.agents: list["Agent"] = []
+        self.order_agent: dict[int, "Agent"] = {}
+        self.reserved: dict[int, float] = {}          # buy oid -> reserved cash left
+        self.order_type: dict[int, str] = {}
+        self.cage_pending: list[Order] = []            # 深交所：超出价格笼子暂存的申报
+        self.preopen_queue: list[tuple] = []           # 9:25-9:30 券商暂存
+        self.granularity = 1.0                         # >1 → coarser background simulation
+        self.prev_close = spec.prev_close_c
+        self.dn, self.up = spec.limits()
+        self.suspended = False
+        self.sigma = spec.sigma_d
+        self.V = spec.adv_shares
+        self.day_index = 0
+        self.date = ""
+        self._reset_day_state()
+        lp = math.log(self.prev_close / 100.0)
+        self.fv = lp
+        self.belief = lp
+        self.S = 0.0            # fast signed-flow memory (shares)
+        self.S_slow = 0.0       # slow signed-flow memory (shares)
+        self.attention = 1.0
+        self.news: list[dict] = []
+        self.announcements: list[dict] = []
+        self.history: list[dict] = list(spec.history)   # daily bars, real then simulated
+
+    # ------------------------------------------------------------------ state
+    def _reset_day_state(self) -> None:
+        self.t = 0.0
+        self.phase = "OPEN_AUCTION"
+        self.open: Optional[int] = None
+        self.high: Optional[int] = None
+        self.low: Optional[int] = None
+        self.last: Optional[int] = None
+        self.volume = 0
+        self.amount = 0.0
+        self.n_trades = 0
+        self.outer = 0
+        self.inner = 0
+        self.tape: deque = deque(maxlen=4000)
+        self.bars: list[Optional[dict]] = [None] * 241
+        self.class_vol = {c: 0 for c in CLASSES}
+        self.class_amt = {c: 0.0 for c in CLASSES}
+        self.flow = {b: [0.0, 0.0] for b in ("small", "medium", "large", "super")}
+        self.mid_hist: deque = deque(maxlen=800)       # (t, mid) every ~2s
+        self.vol_marks: deque = deque(maxlen=800)      # (t, cum volume)
+        self._last_mark = -1e9
+        self.limit_up_touched = False
+        self.limit_dn_touched = False
+        self.opened_board = 0                           # 炸板次数
+        self.seal_hist: deque = deque(maxlen=400)       # (t, seal qty at up limit)
+        self.auction_indicative: tuple[Optional[int], int, int] = (None, 0, 0)
+        self.order_count = 0
+        self.cancel_count = 0
+        self.close_ref: Optional[int] = None
+        self._cache: dict = {}
+
+    # ----------------------------------------------------------------- prices
+    def last_or_prev(self) -> int:
+        return self.last if self.last is not None else self.prev_close
+
+    def mid_c(self) -> float:
+        m = self.book.mid()
+        if m is not None:
+            return m
+        b, a = self.book.best_bid(), self.book.best_ask()
+        if b is not None and b >= self.up:
+            return float(self.up)
+        if a is not None and a <= self.dn:
+            return float(self.dn)
+        return float(self.last_or_prev())
+
+    def impact_frac(self) -> float:
+        """Square-root impact of remembered signed flow: Y·σ·[(1-ψ)·√(S/V) + ψ·√(S_slow/V)]."""
+        V = max(1.0, self.V)
+        psi = ev.PERMANENT_FRACTION_TARGET
+
+        def f(x: float) -> float:
+            return math.copysign(math.sqrt(abs(x) / V), x) if x else 0.0
+
+        x = ev.SQRT_LAW_Y * self.sigma * ((1.0 - psi) * f(self.S) + psi * f(self.S_slow))
+        band = R.LIMIT_PCT[self.spec.board]
+        return max(-band, min(band, x))
+
+    def centre_c(self) -> float:
+        """Latent-liquidity centre in cents (see module docstring)."""
+        return math.exp(self.belief) * 100.0 * (1.0 + self.impact_frac())
+
+    def microprice_c(self) -> float:
+        b, a = self.book.best_bid(), self.book.best_ask()
+        if b is None or a is None:
+            return self.mid_c()
+        qb, qa = self.book.qty_at(BUY, b), self.book.qty_at(SELL, a)
+        if qb + qa <= 0:
+            return (a + b) / 2.0
+        return (b * qa + a * qb) / (qa + qb)
+
+    def calib_h0(self) -> float:
+        c = getattr(self, "calib", None)
+        return c["h0_c"] if c else 1.0
+
+    def mm_centre_c(self) -> float:
+        """Market makers quote around the micro-price, with only a light pull to the latent centre."""
+        return 0.85 * self.microprice_c() + 0.15 * self.centre_c()
+
+    def quote_centre_c(self) -> float:
+        w = ev.MICROPRICE_WEIGHT
+        return w * self.microprice_c() + (1.0 - w) * self.centre_c()
+
+    def imbalance(self, levels: int = 1) -> float:
+        qb = self.book.depth_qty(BUY, levels)
+        qa = self.book.depth_qty(SELL, levels)
+        if qb + qa == 0:
+            return 0.0
+        return (qb - qa) / (qb + qa)
+
+    def ret_over(self, seconds: float) -> float:
+        """Log return of the mid over the last `seconds` (0 if not enough data).  Cached per step."""
+        key = ("r", seconds)
+        c = self._cache.get(key)
+        if c is not None:
+            return c
+        c = self._ret_over(seconds)
+        self._cache[key] = c
+        return c
+
+    def _ret_over(self, seconds: float) -> float:
+        if not self.mid_hist:
+            return 0.0
+        t_now, m_now = self.mid_hist[-1]
+        for t0, m0 in reversed(self.mid_hist):
+            if t_now - t0 >= seconds:
+                return math.log(m_now / m0) if m0 > 0 else 0.0
+        t0, m0 = self.mid_hist[0]
+        return math.log(m_now / m0) if m0 > 0 else 0.0
+
+    def volume_over(self, seconds: float) -> int:
+        key = ("v", seconds)
+        c = self._cache.get(key)
+        if c is not None:
+            return c
+        c = self._volume_over(seconds)
+        self._cache[key] = c
+        return c
+
+    def _volume_over(self, seconds: float) -> int:
+        if not self.vol_marks:
+            return 0
+        t_now, v_now = self.t, self.volume
+        for t0, v0 in reversed(self.vol_marks):
+            if t_now - t0 >= seconds:
+                return v_now - v0
+        return v_now - self.vol_marks[0][1]
+
+    def amount_over(self, seconds: float) -> float:
+        v = self.volume_over(seconds)
+        return v * self.mid_c() / 100.0
+
+    def vwap(self) -> float:
+        return self.amount / self.volume if self.volume > 0 else self.last_or_prev() / 100.0
+
+    def seal_strength(self) -> float:
+        """封单强度 = 涨停封单量 / 近10分钟成交量（>1 视为稳固）。"""
+        q = self.book.qty_at(BUY, self.up)
+        if q <= 0:
+            return 0.0
+        v = max(self.volume_over(600.0), int(self.V / 240.0))
+        return q / max(1, v)
+
+    def seal_weakening(self) -> bool:
+        """封单 60 秒内减少 ≥25% 或强度 < 0.8 — 炸板前兆。"""
+        if not self.seal_hist:
+            return False
+        q_now = self.book.qty_at(BUY, self.up)
+        t_now = self.t
+        ref = None
+        for t0, q0 in reversed(self.seal_hist):
+            if t_now - t0 >= 60.0:
+                ref = q0
+                break
+        drop = ref is not None and ref > 0 and q_now < 0.75 * ref
+        return drop or self.seal_strength() < 0.8
+
+    def consensus_gap(self) -> float:
+        """Log distance of the mid above the consensus (latent centre) — what contrarians fade."""
+        return math.log(max(1.0, self.mid_c()) / max(1.0, self.centre_c()))
+
+    def day_return(self) -> float:
+        return self.last_or_prev() / self.prev_close - 1.0
+
+    def limit_proximity(self) -> float:
+        """0 at prev close, 1 at 涨停 (negative toward 跌停)."""
+        p = self.mid_c()
+        if p >= self.prev_close:
+            return (p - self.prev_close) / max(1, self.up - self.prev_close)
+        return -(self.prev_close - p) / max(1, self.prev_close - self.dn)
+
+    def sealed_up(self) -> bool:
+        b, a = self.book.best_bid(), self.book.best_ask()
+        return b == self.up and a is None
+
+    def sealed_dn(self) -> bool:
+        b, a = self.book.best_bid(), self.book.best_ask()
+        return a == self.dn and b is None
+
+    def tick_bps(self) -> float:
+        return 1e4 / max(1.0, self.mid_c())
+
+    def u_shape(self) -> float:
+        if self.t < R.T_0930:
+            return 1.0
+        k = int((self.t - R.T_0930) // 1800)
+        k = max(0, min(7, k))
+        w = ev.INTRADAY_U
+        return w[k] * len(w) / sum(w)
+
+    # ------------------------------------------------------------ order entry
+    def new_oid(self) -> int:
+        return self.eng.next_oid()
+
+    def _phase_accepts(self) -> Optional[str]:
+        if self.suspended:
+            return "该股票停牌中"
+        if self.phase == "CLOSED":
+            return "已收盘，不接受申报"
+        return None
+
+    def submit(self, agent: "Agent", owner: str, cls: str, side: int, otype: str, price: Optional[int],
+               qty: int, tag: str = "", validate_lots: bool = False) -> dict[str, Any]:
+        """Common order-entry pipeline for every participant (user and agents)."""
+        err = self._phase_accepts()
+        if err:
+            return {"ok": False, "err": err}
+        if self.phase == "PRE_OPEN":
+            self.preopen_queue.append((agent, owner, cls, side, otype, price, qty, tag, validate_lots))
+            return {"ok": True, "queued": True, "msg": "9:25-9:30 暂存，开盘后报送"}
+        is_mkt = otype != "LIMIT"
+        if is_mkt and self.phase != "CONTINUOUS":
+            return {"ok": False, "err": "集合竞价阶段仅接受限价申报"}
+        if is_mkt and otype not in R.allowed_order_types(self.spec.exchange):
+            return {"ok": False, "err": f"{R.ORDER_TYPES.get(otype, otype)} 不适用于该市场"}
+        sellable = agent.sellable(owner, self.sym) if side == SELL else 0
+        if validate_lots:
+            e = R.validate_qty(self.spec.board, self.spec.exchange, side, qty, sellable, is_mkt)
+            if e:
+                return {"ok": False, "err": e}
+        elif side == SELL and qty > sellable:
+            return {"ok": False, "err": "可卖数量不足"}
+        # regulation pre-trade (restrictions, ST cap, programmatic counters)
+        e = self.eng.regulator.pre_trade(self, owner, cls, side, qty)
+        if e:
+            return {"ok": False, "err": e}
+
+        best_opp = self.book.best(-side)
+        best_own = self.book.best(side)
+        cage_lo, cage_hi = R.price_cage(side, self.spec.board, self.book.best_bid(), self.book.best_ask(),
+                                        self.last, self.prev_close)
+        max_levels = None
+        if otype == "LIMIT":
+            if price is None:
+                return {"ok": False, "err": "限价委托须填写价格"}
+            if price > self.up or price < self.dn:
+                return {"ok": False, "err": f"委托价格超出涨跌停限制 [{self.dn / 100:.2f}, {self.up / 100:.2f}]"}
+            lim = price
+        else:
+            if otype == "OWN_BEST":
+                if best_own is None:
+                    return {"ok": False, "err": "本方无申报，本方最优价格申报无效"}
+                price = best_own
+                lim = price
+            else:
+                if best_opp is None:
+                    return {"ok": False, "err": "对手方无申报，市价申报无效"}
+                if otype == "CP_BEST":
+                    price = best_opp
+                    lim = price
+                else:
+                    lim = min(cage_hi, self.up) if side == BUY else max(cage_lo, self.dn)
+                    price = lim
+                    if otype in ("B5_IOC", "B5_TL"):
+                        max_levels = 5
+        # reservation (finite capital / holdings)
+        if side == BUY:
+            fee_pad = agent.fees.commission_min + price * qty / 100.0 * 0.0004
+            need = price * qty / 100.0 + fee_pad
+            if not agent.reserve_buy(owner, need):
+                return {"ok": False, "err": "可用资金不足"}
+        else:
+            if not agent.reserve_sell(owner, self.sym, qty):
+                return {"ok": False, "err": "可卖数量不足"}
+            need = 0.0
+        o = Order(self.new_oid(), owner, cls, side, price, qty, self.t, tag)
+        self.order_agent[o.oid] = agent
+        self.order_type[o.oid] = otype
+        if side == BUY:
+            self.reserved[o.oid] = need
+        self.order_count += 1
+        self.eng.regulator.on_order(self, o, otype)
+
+        # call auctions: rest only
+        if self.phase in ("OPEN_AUCTION", "OPEN_AUCTION_NC", "CLOSE_AUCTION"):
+            self.book.rest(o)
+            agent.on_accept(o)
+            return {"ok": True, "order": o, "fills": []}
+
+        # continuous: price cage for limit orders
+        if otype == "LIMIT" and not (cage_lo <= price <= cage_hi):
+            if self.spec.exchange == "SZ":
+                self.cage_pending.append(o)
+                agent.on_accept(o)
+                return {"ok": True, "order": o, "fills": [], "msg": "超出价格笼子，暂存于交易主机"}
+            self._finish(o, "rejected")
+            return {"ok": False, "err": f"超出有效申报价格范围（价格笼子 {cage_lo / 100:.2f}-{min(cage_hi, self.up) / 100:.2f}）"}
+
+        if otype == "FOK" and self.book.available_to(side, lim) < qty:
+            self._finish(o, "cancelled")
+            return {"ok": True, "order": o, "fills": [], "msg": "全额成交或撤销：对手方数量不足，已撤销"}
+
+        agent.on_accept(o)
+        stp: list[Order] = []
+        fills = self.book.match(o, lim, self.t, max_levels=max_levels, stp_cancels=stp)
+        for r in stp:
+            self._finish(r, "stp_cancelled")
+        if fills:
+            self._on_fills(fills, o)
+        if o.rem > 0:
+            if otype in ("LIMIT", "CP_BEST", "OWN_BEST"):
+                self.book.rest(o)
+                self.eng.regulator.after_rest(self, o)
+            elif otype == "B5_TL" and fills:
+                o.price = fills[-1].price
+                self.book.rest(o)
+                self.eng.regulator.after_rest(self, o)
+            else:
+                self._finish(o, "cancelled")
+        else:
+            self._finish(o, "filled")
+        return {"ok": True, "order": o, "fills": fills}
+
+    def cancel(self, oid: int, force: bool = False) -> bool:
+        if not force and self.phase in ("OPEN_AUCTION_NC", "PRE_OPEN", "CLOSE_AUCTION", "CLOSED"):
+            return False
+        o = self.book.cancel(oid)
+        if o is None:
+            for i, p in enumerate(self.cage_pending):
+                if p.oid == oid:
+                    o = self.cage_pending.pop(i)
+                    break
+        if o is None:
+            return False
+        self.cancel_count += 1
+        self.eng.regulator.on_cancel(self, o)
+        self._finish(o, "cancelled")
+        return True
+
+    def _finish(self, o: Order, reason: str) -> None:
+        agent = self.order_agent.pop(o.oid, None)
+        self.order_type.pop(o.oid, None)
+        if agent is None:
+            return
+        if o.side == BUY:
+            left = self.reserved.pop(o.oid, 0.0)
+            if left > 0:
+                agent.release_buy(o.owner, left)
+        elif o.rem > 0:
+            agent.release_sell(o.owner, self.sym, o.rem)
+        agent.on_done(o, reason)
+
+    # ------------------------------------------------------------- settlement
+    def _on_fills(self, fills: list[Fill], aggressor: Optional[Order]) -> None:
+        agg_amt = 0.0
+        for f in fills:
+            px = f.price / 100.0
+            amt = px * f.qty
+            ba = self.order_agent.get(f.buy.oid)
+            sa = self.order_agent.get(f.sell.oid)
+            if ba is not None:
+                fee = ba.fees.calc(BUY, amt)
+                fee_t = sum(fee)
+                # release reservation proportional to the order's own limit price
+                res_part = f.buy.price / 100.0 * f.qty + fee_t
+                left = self.reserved.get(f.buy.oid, 0.0)
+                use = min(left, res_part) if f.buy.rem > 0 else left
+                self.reserved[f.buy.oid] = left - use
+                ba.settle_buy(f.buy.owner, self.sym, f.qty, px, fee_t, use)
+                ba.on_fill(f.buy, f.qty, f.price, self)
+            if sa is not None:
+                fee = sa.fees.calc(SELL, amt)
+                sa.settle_sell(f.sell.owner, self.sym, f.qty, px, sum(fee))
+                sa.on_fill(f.sell, f.qty, f.price, self)
+            self._record_trade(f)
+            agg_amt += amt
+            self.eng.regulator.on_fill(self, f)
+        for f in fills:
+            for o in (f.buy, f.sell):
+                if o.rem == 0 and o is not aggressor and o.oid in self.order_agent:
+                    self._finish(o, "filled")
+        if aggressor is not None and fills:
+            q = sum(f.qty for f in fills)
+            self.S += aggressor.side * q
+            self.S_slow += aggressor.side * q
+            b = size_bucket(agg_amt)
+            self.flow[b][0 if aggressor.side == BUY else 1] += agg_amt
+            self.tape.append((self.t, fills[-1].price, q, aggressor.side, aggressor.cls))
+
+    def _record_trade(self, f: Fill) -> None:
+        p = f.price
+        q = f.qty
+        amt = p / 100.0 * q
+        self.last = p
+        if self.open is None:
+            self.open = p
+        self.high = p if self.high is None else max(self.high, p)
+        self.low = p if self.low is None else min(self.low, p)
+        self.volume += q
+        self.amount += amt
+        self.n_trades += 1
+        if f.aggressor == BUY:
+            self.outer += q
+        elif f.aggressor == SELL:
+            self.inner += q
+        for c in (f.buy.cls, f.sell.cls):
+            self.class_vol[c] += q
+            self.class_amt[c] += amt
+        if p >= self.up:
+            self.limit_up_touched = True
+        if p <= self.dn:
+            self.limit_dn_touched = True
+        mi = R.minute_index(self.t) if self.phase != "CLOSE_AUCTION" else 240
+        if self.phase == "CLOSED":
+            mi = 240
+        bar = self.bars[mi]
+        if bar is None:
+            bar = {"o": p, "h": p, "l": p, "c": p, "v": 0, "a": 0.0}
+            self.bars[mi] = bar
+        bar["h"] = max(bar["h"], p)
+        bar["l"] = min(bar["l"], p)
+        bar["c"] = p
+        bar["v"] += q
+        bar["a"] += amt
+        if f.aggressor == 0:
+            self.tape.append((self.t, p, q, 0, "A"))
+
+    # ------------------------------------------------------------- auctions
+    def _auction(self, final: bool) -> None:
+        ref = self.prev_close if self.open is None else (self.last or self.prev_close)
+        price, vol, imb = self.book.auction_equilibrium(ref, self.dn, self.up)
+        self.auction_indicative = (price, vol, imb)
+        if not final or price is None:
+            return
+        fills = self.book.auction_uncross(price, self.t)
+        for f in fills:
+            ba = self.order_agent.get(f.buy.oid)
+            sa = self.order_agent.get(f.sell.oid)
+            amt = f.price / 100.0 * f.qty
+            if ba is not None:
+                fee_t = sum(ba.fees.calc(BUY, amt))
+                res_part = f.buy.price / 100.0 * f.qty + fee_t
+                left = self.reserved.get(f.buy.oid, 0.0)
+                use = min(left, res_part) if f.buy.rem > 0 else left
+                self.reserved[f.buy.oid] = left - use
+                ba.settle_buy(f.buy.owner, self.sym, f.qty, f.price / 100.0, fee_t, use)
+                ba.on_fill(f.buy, f.qty, f.price, self)
+            if sa is not None:
+                sa.settle_sell(f.sell.owner, self.sym, f.qty, f.price / 100.0, sum(sa.fees.calc(SELL, amt)))
+                sa.on_fill(f.sell, f.qty, f.price, self)
+            self._record_trade(f)
+            self.eng.regulator.on_fill(self, f)
+        for f in fills:
+            for o in (f.buy, f.sell):
+                if o.rem == 0 and o.oid in self.order_agent:
+                    self._finish(o, "filled")
+        if not fills and self.open is None and final:
+            pass
+
+    # ----------------------------------------------------------------- clock
+    def set_phase(self, new: str) -> None:
+        old = self.phase
+        if new == old:
+            return
+        if old in ("OPEN_AUCTION", "OPEN_AUCTION_NC") and new in ("PRE_OPEN", "CONTINUOUS"):
+            self._auction(final=True)
+            self.eng.regulator.auction_checks(self, "open")
+        if new == "CLOSE_AUCTION":
+            self.close_ref = self.last_or_prev()
+        self.phase = new
+        if new == "CONTINUOUS" and old in ("PRE_OPEN", "OPEN_AUCTION", "OPEN_AUCTION_NC"):
+            q = self.preopen_queue
+            self.preopen_queue = []
+            for args in q:
+                self.submit(*args)
+        if new == "CLOSED":
+            if old == "CLOSE_AUCTION":
+                self._auction(final=True)
+                self.eng.regulator.auction_checks(self, "close")
+            self._expire_all()
+        for a in self.agents:
+            a.on_phase(self, old, new)
+
+    def _expire_all(self) -> None:
+        for o in self.book.expire_all():
+            self._finish(o, "expired")
+        for o in self.cage_pending:
+            self._finish(o, "expired")
+        self.cage_pending = []
+
+    def _release_cage(self) -> None:
+        if not self.cage_pending or self.phase != "CONTINUOUS":
+            return
+        keep = []
+        for o in self.cage_pending:
+            lo, hi = R.price_cage(o.side, self.spec.board, self.book.best_bid(), self.book.best_ask(),
+                                  self.last, self.prev_close)
+            if lo <= o.price <= hi:
+                stp: list[Order] = []
+                fills = self.book.match(o, o.price, self.t, stp_cancels=stp)
+                for r in stp:
+                    self._finish(r, "stp_cancelled")
+                if fills:
+                    self._on_fills(fills, o)
+                if o.rem > 0:
+                    self.book.rest(o)
+                else:
+                    self._finish(o, "filled")
+            else:
+                keep.append(o)
+        self.cage_pending = keep
+
+    def step(self, dt: float, d_market: float) -> None:
+        """Advance this stock by dt sim-seconds.  d_market = market factor increment (log)."""
+        if self.suspended:
+            self.t = min(R.DAY_END, self.t + dt)
+            return
+        t_new = min(R.DAY_END, self.t + dt)
+        new_phase = R.phase(t_new)
+        self.t = t_new
+        if new_phase != self.phase:
+            self.set_phase(new_phase)
+        if self.phase == "CLOSED":
+            return
+        self._cache = {}
+        # latent dynamics
+        sig_tot = 0.85 * self.sigma
+        sm = self.eng.sigma_market
+        sig_i = math.sqrt(max(1e-8, sig_tot * sig_tot - (self.spec.beta * sm) ** 2))
+        per_sec = 1.0 / R.DAY_END
+        dW = self.rng.gauss(0.0, 1.0) * sig_i * math.sqrt(dt * per_sec)
+        d_pub = self.spec.beta * d_market + dW
+        self.fv += d_pub
+        self.belief += d_pub
+        # private information slowly becomes public (fv → belief over days)
+        self.belief += ev.INFO_DIFFUSION_PER_SEC * dt * (self.fv - self.belief)
+        self.S *= math.exp(-dt / ev.IMPACT_MEMORY_SEC)
+        self.S_slow *= math.exp(-dt / ev.IMPACT_SLOW_MEMORY_SEC)
+        self.attention = 1.0 + (self.attention - 1.0) * math.exp(-dt / 1800.0)
+        # agents
+        for a in self.agents:
+            a.step(self, dt)
+        self._release_cage()
+        if self.phase in ("OPEN_AUCTION", "OPEN_AUCTION_NC", "CLOSE_AUCTION") and \
+                self.t - getattr(self, "_last_ind", -1e9) >= 3.0:
+            self._last_ind = self.t
+            self._auction(final=False)
+        # marks for momentum / volume statistics
+        if self.t - self._last_mark >= 2.0:
+            self._last_mark = self.t
+            self.mid_hist.append((self.t, self.mid_c()))
+            self.vol_marks.append((self.t, self.volume))
+            if self.book.best_bid() == self.up:
+                self.seal_hist.append((self.t, self.book.qty_at(BUY, self.up)))
+        self.eng.regulator.on_step(self)
+
+    # ------------------------------------------------------------------ news
+    def inject_news(self, jump: float, title: str) -> None:
+        """Fundamental news: fv jumps fully, the public part reaches belief at once."""
+        self.fv += jump
+        self.belief += 0.5 * jump
+        self.attention += 2.5 + 40.0 * abs(jump)
+        self.news.append({"t": self.t, "time": R.clock_str(self.t), "title": title, "jump": jump})
+        for a in self.agents:
+            a.on_news(self, jump)
+
+    # --------------------------------------------------------------- day roll
+    def start_day(self, day_index: int, date: str, overnight_market: float) -> None:
+        self.day_index = day_index
+        self.date = date
+        self._reset_day_state()
+        self.dn, self.up = R.price_limits(self.prev_close, self.spec.board)
+        sm = self.eng.sigma_market
+        sig_i = math.sqrt(max(1e-8, (0.45 * self.sigma) ** 2 - (self.spec.beta * sm * 0.4) ** 2))
+        d = self.spec.beta * overnight_market + self.rng.gauss(0.0, sig_i)
+        self.fv += d
+        self.belief += d
+        self.S = 0.0                      # transient impact does not survive the night
+        self.S_slow *= math.exp(-3 * 3600.0 / ev.IMPACT_SLOW_MEMORY_SEC)
+        self.attention = 1.0 + (self.attention - 1.0) * 0.5
+        for a in self.agents:
+            a.on_day_start(self)
+
+    def end_day(self) -> dict:
+        close = self.last_or_prev()
+        bar = {
+            "date": self.date, "open": (self.open or close) / 100.0, "high": (self.high or close) / 100.0,
+            "low": (self.low or close) / 100.0, "close": close / 100.0, "volume": self.volume,
+            "amount": round(self.amount, 2), "sim": True,
+        }
+        if not self.suspended:
+            self.history.append(bar)
+        for a in self.agents:
+            a.on_day_end(self)
+        self.prev_close = close
+        return bar
+
+    # ------------------------------------------------------------- reporting
+    def participant_shares(self) -> dict[str, float]:
+        tot = sum(self.class_amt.values())
+        if tot <= 0:
+            return {c: 0.0 for c in CLASSES}
+        return {c: self.class_amt[c] / tot for c in CLASSES}
