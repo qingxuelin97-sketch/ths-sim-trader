@@ -1,0 +1,282 @@
+{
+ "symbol": "sh600797",
+ "source": "东方财富F10（股东研究/公司概况/股本结构/主要指标/分红融资）",
+ "fetched_at": "2026-12-16 23:11:38",
+ "name": "浙大网新",
+ "industry": "信息技术-计算机软件-其他软件服务",
+ "listing_date": "1997-04-18",
+ "ipo_price": 6.12,
+ "total_shares": 1027526370,
+ "float_a_shares": 1027526370,
+ "limited_shares": null,
+ "bps": 3.14371513678,
+ "eps": -0.06,
+ "report": "2026三季报",
+ "holders_count": 156629,
+ "holders_count_date": "2026-09-30",
+ "holders_count_change_pct": -0.6401,
+ "avg_free_shares": 6560,
+ "hold_focus": "非常分散",
+ "holders_count_history": [
+  {
+   "date": "2026-09-30",
+   "count": 156629,
+   "price": 6.45
+  },
+  {
+   "date": "2026-06-30",
+   "count": 157638,
+   "price": 6.369668224
+  },
+  {
+   "date": "2026-03-31",
+   "count": 172992,
+   "price": 8.8976303004
+  },
+  {
+   "date": "2025-12-31",
+   "count": 185098,
+   "price": 9.8630331406
+  },
+  {
+   "date": "2025-09-30",
+   "count": 211691,
+   "price": 11.2066350316
+  },
+  {
+   "date": "2025-06-30",
+   "count": 186728,
+   "price": 9.4848340898
+  },
+  {
+   "date": "2025-03-31",
+   "count": 220664,
+   "price": 11.2763032778
+  },
+  {
+   "date": "2024-12-31",
+   "count": 126304,
+   "price": 7.1459715388
+  },
+  {
+   "date": "2024-09-30",
+   "count": 91710,
+   "price": 5.7625592214
+  },
+  {
+   "date": "2024-06-30",
+   "count": 94032,
+   "price": 4.6080568558
+  }
+ ],
+ "controller": null,
+ "controller_ratio": null,
+ "top_float_holders": [
+  {
+   "rank": 1,
+   "name": "浙江网新集团有限公司",
+   "type": "其它",
+   "shares": 55750000,
+   "pct": 5.4257,
+   "change": "-9000000"
+  },
+  {
+   "rank": 2,
+   "name": "周文彬",
+   "type": "个人",
+   "shares": 12750000,
+   "pct": 1.2408,
+   "change": "-550000"
+  },
+  {
+   "rank": 3,
+   "name": "香港中央结算有限公司",
+   "type": "其它",
+   "shares": 7362661,
+   "pct": 0.7165,
+   "change": "-1725372"
+  },
+  {
+   "rank": 4,
+   "name": "史烈",
+   "type": "个人",
+   "shares": 3920819,
+   "pct": 0.3816,
+   "change": "不变"
+  },
+  {
+   "rank": 5,
+   "name": "姚玮俊",
+   "type": "个人",
+   "shares": 3100000,
+   "pct": 0.3017,
+   "change": "新进"
+  },
+  {
+   "rank": 6,
+   "name": "沈越",
+   "type": "个人",
+   "shares": 2784118,
+   "pct": 0.271,
+   "change": "不变"
+  },
+  {
+   "rank": 7,
+   "name": "欧建峰",
+   "type": "个人",
+   "shares": 2659600,
+   "pct": 0.2588,
+   "change": "608000"
+  },
+  {
+   "rank": 8,
+   "name": "任文志",
+   "type": "个人",
+   "shares": 2455043,
+   "pct": 0.2389,
+   "change": "-580000"
+  },
+  {
+   "rank": 9,
+   "name": "杨宏伟",
+   "type": "个人",
+   "shares": 2411700,
+   "pct": 0.2347,
+   "change": "不变"
+  },
+  {
+   "rank": 10,
+   "name": "应欢如",
+   "type": "个人",
+   "shares": 2301000,
+   "pct": 0.2239,
+   "change": "不变"
+  }
+ ],
+ "top_holders": [
+  {
+   "rank": 1,
+   "name": "浙江网新集团有限公司",
+   "shares": 55750000,
+   "pct": 5.43,
+   "type": "流通A股"
+  },
+  {
+   "rank": 2,
+   "name": "周文彬",
+   "shares": 12750000,
+   "pct": 1.24,
+   "type": "流通A股"
+  },
+  {
+   "rank": 3,
+   "name": "香港中央结算有限公司",
+   "shares": 7362661,
+   "pct": 0.72,
+   "type": "流通A股"
+  },
+  {
+   "rank": 4,
+   "name": "史烈",
+   "shares": 3920819,
+   "pct": 0.38,
+   "type": "流通A股"
+  },
+  {
+   "rank": 5,
+   "name": "姚玮俊",
+   "shares": 3100000,
+   "pct": 0.3,
+   "type": "流通A股"
+  },
+  {
+   "rank": 6,
+   "name": "沈越",
+   "shares": 2784118,
+   "pct": 0.27,
+   "type": "流通A股"
+  },
+  {
+   "rank": 7,
+   "name": "欧建峰",
+   "shares": 2659600,
+   "pct": 0.26,
+   "type": "流通A股"
+  },
+  {
+   "rank": 8,
+   "name": "任文志",
+   "shares": 2455043,
+   "pct": 0.24,
+   "type": "流通A股"
+  },
+  {
+   "rank": 9,
+   "name": "杨宏伟",
+   "shares": 2411700,
+   "pct": 0.23,
+   "type": "流通A股"
+  },
+  {
+   "rank": 10,
+   "name": "应欢如",
+   "shares": 2301000,
+   "pct": 0.22,
+   "type": "流通A股"
+  }
+ ],
+ "org_ratio_pct": 6.1421938,
+ "lifts": [],
+ "dividends": [
+  {
+   "date": "2026-08-22",
+   "plan": "不分配不转增",
+   "progress": "董事会预案"
+  },
+  {
+   "date": "2026-07-06",
+   "plan": "10派0.3元",
+   "progress": "实施方案"
+  },
+  {
+   "date": "2025-08-22",
+   "plan": "不分配不转增",
+   "progress": "董事会预案"
+  },
+  {
+   "date": "2025-04-23",
+   "plan": "不分配不转增",
+   "progress": "股东大会预案"
+  },
+  {
+   "date": "2024-08-23",
+   "plan": "不分配不转增",
+   "progress": "董事会预案"
+  },
+  {
+   "date": "2024-06-20",
+   "plan": "10派0.4元",
+   "progress": "实施方案"
+  },
+  {
+   "date": "2023-08-23",
+   "plan": "不分配不转增",
+   "progress": "董事会预案"
+  },
+  {
+   "date": "2023-07-04",
+   "plan": "10派0.3元",
+   "progress": "实施方案"
+  },
+  {
+   "date": "2022-08-20",
+   "plan": "不分配不转增",
+   "progress": "董事会预案"
+  },
+  {
+   "date": "2022-04-20",
+   "plan": "不分配不转增",
+   "progress": "股东大会预案"
+  }
+ ]
+}

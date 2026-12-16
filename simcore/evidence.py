@@ -148,3 +148,112 @@ TURNOVER_SHARE_TARGET = {
 # Typical A-share pattern: heavy first 30 min, trough around 11:00/13:30, rising
 # into the close.  ASSUMPTION on exact weights (normalised in code).
 INTRADAY_U = [2.10, 1.30, 1.00, 0.85, 0.95, 0.85, 0.90, 1.25]
+
+# ---------------------------------------------------------------------------
+# (c) Real intraday shape and daily range — [REAL-5M], [REAL-1D]
+# ---------------------------------------------------------------------------
+# Pooled over the 12-stock universe, 247 stock-days of 新浪 5-minute bars
+# (tools/fetch_real_data.py → tools/real_targets.py → data/real_targets.json).
+# 48 slots: 09:35 … 11:30, 13:05 … 15:00 (slot 0 includes the opening auction,
+# slot 47 the closing auction).  The file is read at import when present; the
+# literals below are the values measured on 2026-12-16 and serve as fallback.
+_VOL_SHARE_FALLBACK = [
+    11.693, 4.894, 3.709, 3.748, 3.067, 2.661, 2.565, 2.445, 2.122, 1.778, 1.715, 1.575, 1.747, 1.496, 1.454, 1.351,
+    1.333, 1.229, 1.244, 1.203, 1.156, 1.374, 1.385, 1.33, 2.776, 1.742, 1.629, 1.622, 1.505, 1.437, 1.703, 1.432,
+    1.348, 1.344, 1.342, 1.296, 1.54, 1.427, 1.446, 1.411, 1.34, 1.437, 1.618, 1.668, 1.963, 2.395, 3.262, 3.043]
+_ABSR_FALLBACK = [
+    0.232, 0.1196, 0.0975, 0.1193, 0.0975, 0.0886, 0.0941, 0.0816, 0.0727, 0.0697, 0.0645, 0.0617, 0.0714, 0.0552,
+    0.0629, 0.0672, 0.0749, 0.0531, 0.0567, 0.0521, 0.0529, 0.0657, 0.0598, 0.0565, 0.1026, 0.0682, 0.0666, 0.0707,
+    0.0669, 0.0623, 0.0608, 0.0598, 0.0591, 0.0399, 0.0534, 0.0532, 0.0549, 0.0605, 0.0512, 0.0524, 0.0541, 0.0494,
+    0.0501, 0.0469, 0.0538, 0.0511, 0.0607, 0.0596]
+
+
+def _load_real_targets() -> dict:
+    import json
+    from pathlib import Path
+    p = Path(__file__).resolve().parent.parent / "data" / "real_targets.json"
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+REAL_TARGETS = _load_real_targets()
+_pooled = REAL_TARGETS.get("intraday_pooled", {})
+INTRADAY_VOL_SHARE = _pooled.get("vol_share") or _VOL_SHARE_FALLBACK
+INTRADAY_ABSR = _pooled.get("absr_over_range") or _ABSR_FALLBACK
+
+# Latent-value variance per 5-minute slot ∝ (mean |r| in that slot)² — this puts
+# ≈40% of the intraday variance in the first 30 minutes, which by the arcsine law
+# reproduces the real share of daily highs/lows set in the first 30 minutes (45–48%).
+_sq = [x * x for x in INTRADAY_ABSR]
+INTRADAY_VAR_W = [x / sum(_sq) for x in _sq]
+
+# Opening-auction share of daily volume (part of slot 0 that the auction itself
+# produces).  ASSUMPTION ≈2% for A-shares (large caps 1–2%, small caps up to 3%).
+OPEN_AUCTION_VOL_SHARE = 2.0
+# Agent activity per slot (mean 1 over the continuous session).
+_act = list(INTRADAY_VOL_SHARE)
+_act[0] = max(_act[1], _act[0] - OPEN_AUCTION_VOL_SHARE)
+INTRADAY_ACTIVITY = [x * len(_act) / sum(_act) for x in _act]
+
+# Daily volatility regime: v_d = exp(s·z_d − s²), z_d AR(1) with persistence φ.
+# Calibrated so that range dispersion (p90/mean ≈ 1.45–1.7) and range ACF(1)
+# (0.25–0.5) match [REAL-1D]; see tools/calib_range.py.
+VOL_REGIME_SD = 0.30
+VOL_REGIME_PHI = 0.55
+# Share of the stock's daily variance carried by the latent value (the rest comes
+# from order-flow impact and microstructure).  Calibrated with tools/calib_range.py.
+LATENT_VOL_FRACTION = 0.85
+# Default overnight share of daily s.d. when a stock has no real target:
+# real |gap| / σ ≈ 0.21–0.34 → gap s.d. ≈ 0.27–0.43 σ.
+OVERNIGHT_SD_FRAC = 0.33
+# Intraday sentiment swings (OU) e-folding time.  ASSUMPTION 30 min, matching the
+# horizon of the real variance ratio used to size them (universe._noise_frac).
+SENTIMENT_TAU_SEC = 1800.0
+# Retail decision rate in the closing call auction relative to the base rate.
+# Calibrated to the real share of volume in the last 10 minutes (≈6.3%, [REAL-5M]).
+CLOSE_AUCTION_RETAIL_RATE = 1.6
+# Market makers' quote centre: weight on the micro-price vs the fair-value (latent
+# centre).  ASSUMPTION 0.6 — quotes follow the book but lean toward fair value, so a
+# price displaced from value is corrected within minutes (large-tick stocks too).
+MM_MICRO_WEIGHT = 0.45
+# Tilt of liquidity-demand (aggressive) orders toward the latent centre: at most
+# ±LATENT_FLOW_TILT on the buy probability when the price is far from consensus.
+LATENT_FLOW_TILT = 0.3
+
+# ---------------------------------------------------------------------------
+# (d) Holders (股东) and 减持 — [JIANCHI-2024]
+# ---------------------------------------------------------------------------
+# [JIANCHI-2024] 证监会《上市公司股东减持股份管理暂行办法》(2024-05-24) and the SSE/SZSE
+#   self-regulatory guidelines on shareholder sales: 15-trading-day pre-disclosure for
+#   大股东 sales by bidding or block trade; ≤1% of total shares per rolling 3 months by
+#   bidding (also for pre-IPO shares of smaller holders); 控股股东/实控人 barred when the
+#   stock is below its IPO price (破发) or book value (破净) or dividends fall short.
+# Base daily hazard that a non-state 大股东 announces a reduction plan at neutral prices.
+# ASSUMPTION: several thousand plans a year across ~5,300 A-share companies ≈ 0.3–0.5
+# plans per company-year; rises up to ×5 at 1-year highs and ×4 after a +45% month.
+INSIDER_PLAN_HAZARD = 0.0008
+# Price reaction to a reduction-plan announcement, in units of daily σ.  ASSUMPTION:
+# announcements are read as supply ahead; size kept moderate (0.3–1.0 σ).
+PLAN_ANNOUNCE_JUMP_SIGMA = (0.3, 1.0)
+# Holders work sales at most this fraction of the last 5 minutes' volume.  ASSUMPTION.
+HOLDER_PARTICIPATION = 0.15
+# Free holders (<5%, 产业资本/PE/大户): minimum gain over cost before selling, 5-day
+# run-up that activates selling, and the share of their stake they sell per day.
+# ASSUMPTION — chosen so that a fast +20–30% move meets real supply within days.
+FREE_HOLDER_MIN_GAIN = (0.3, 1.0)
+FREE_HOLDER_TRIGGER_R5 = (0.12, 0.25)
+FREE_HOLDER_DAILY_FRAC = 0.02
+
+# ---------------------------------------------------------------------------
+# (e) Main-force presence (主力是否在场) — [HOT-PRESENCE]
+# ---------------------------------------------------------------------------
+# 游资 concentrate on a small set of names each day (the stocks on the 龙虎榜: limit-ups,
+# big movers, news).  ASSUMPTION: a "hot" (题材) stock has hot money on ~60% of days once
+# it is in play and is entered on ~25% of days otherwise; an ordinary stock on ~3% of
+# days, more after a limit-up, news (attention) or a strong 3-day run.
+HOT_STAY_HOT = 0.60
+HOT_ENTER_HOT = 0.25
+HOT_STAY_COLD = 0.35
+HOT_ENTER_COLD = 0.03

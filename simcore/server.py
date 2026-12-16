@@ -131,8 +131,22 @@ def create_app(engine: Optional[SimEngine] = None, run_loop: bool = True) -> Fas
         return V.minute(eng(), sym_or_404(sym))
 
     @app.get("/api/kline/{sym}")
-    async def api_kline(sym: str, limit: int = 300) -> list:
-        return V.kline(eng(), sym_or_404(sym), max(10, min(1000, limit)))
+    async def api_kline(sym: str, limit: int = 300, period: str = "day") -> list:
+        if period not in ("day", "week", "month"):
+            raise HTTPException(400, "period 只能是 day / week / month")
+        return V.kline(eng(), sym_or_404(sym), max(10, min(1000, limit)), period)
+
+    @app.get("/api/minute5/{sym}")
+    async def api_minute5(sym: str) -> dict:
+        return V.minute5(eng(), sym_or_404(sym))
+
+    @app.get("/api/chips/{sym}")
+    async def api_chips(sym: str) -> dict:
+        return V.chips(eng(), sym_or_404(sym))
+
+    @app.get("/api/profile/{sym}")
+    async def api_profile(sym: str) -> dict:
+        return V.profile(eng(), sym_or_404(sym))
 
     @app.get("/api/flow/{sym}")
     async def api_flow(sym: str) -> dict:

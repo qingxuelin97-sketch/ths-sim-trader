@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from .engine import SimEngine
     from .market import StockMarket
 
-MONITORED = ("U", "H", "I", "Q")
+MONITORED = ("U", "H", "I", "Q", "G")
 WINDOW_DAYS = 20
 
 
@@ -113,10 +113,31 @@ class Regulator:
         until = self.is_restricted(owner, m.sym)
         if until is not None:
             return f"账户因异常交易被采取限制交易措施，第{until + 1}个交易日前不得交易该股票"
+        if cls == "G" and side == SELL:
+            r = self.holder_sale_check(m, owner, qty)
+            if r:
+                return r
         if m.spec.board == "ST" and side == BUY and cls != "R":
             mon = self._m(owner, m.sym)
             if mon.st_buy_today + qty > ev.ST_DAILY_BUY_CAP:
                 return f"风险警示股票单账户当日累计买入不得超过{ev.ST_DAILY_BUY_CAP // 10000}万股"
+        return None
+
+    @staticmethod
+    def holder_sale_check(m: "StockMarket", owner: str, qty: int) -> Optional[str]:
+        """股东减持合规 [JIANCHI-2024]: 预披露、3 个月 1% 上限、控股股东破发/破净/分红不达标禁减."""
+        ag = next((a for a in m.agents if getattr(a, "aid", None) == owner), None)
+        if ag is None:
+            return None
+        if hasattr(ag, "may_sell_today"):
+            r = ag.may_sell_today(m)
+            if r:
+                return f"大股东减持不合规：{r}"
+            if ag.window_sold(m.day_index) + qty > ag.window_cap():
+                return "大股东集中竞价减持超过任意连续3个月总股本1%的上限"
+        elif getattr(ag, "info", {}).get("pre_ipo"):
+            if ag.window_sold(m.day_index) + qty > ag.window_cap():
+                return "首发前股份集中竞价减持超过任意连续3个月总股本1%的上限"
         return None
 
     # ------------------------------------------------------------- event hooks

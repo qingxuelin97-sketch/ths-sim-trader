@@ -6,10 +6,10 @@ import math
 from typing import Any, Optional
 
 from . import rules as R
-from .agents import HotMoney, Institution, QuantAlpha, QuantMM, RetailPopulation
+from . import chips as CH
 from .book import BUY, SELL
 from .engine import SimEngine
-from .market import CLASS_CN, StockMarket
+from .market import StockMarket
 
 
 def _p(c: Optional[int]) -> Optional[float]:
@@ -109,10 +109,10 @@ def ticks(eng: SimEngine, sym: str, n: int = 80) -> list[dict[str, Any]]:
     m = eng.markets[sym]
     out = []
     for rec in itertools.islice(reversed(m.tape), n):
-        t, p, qty, side, cls = rec
+        t, p, qty, side, _cls = rec
         out.append({"time": R.clock_str(t), "price": _p(p), "vol": max(1, qty // 100),
                     "dir": "B" if side == BUY else ("S" if side == SELL else ""),
-                    "cls": cls if cls in CLASS_CN else "", "amt": round(p / 100.0 * qty, 0)})
+                    "amt": round(p / 100.0 * qty, 0)})
     return out
 
 
@@ -140,74 +140,106 @@ def minute(eng: SimEngine, sym: str) -> dict[str, Any]:
             "points": pts}
 
 
-def kline(eng: SimEngine, sym: str, limit: int = 300) -> list[dict[str, Any]]:
+def kline(eng: SimEngine, sym: str, limit: int = 300, period: str = "day") -> list[dict[str, Any]]:
     m = eng.markets[sym]
-    bars = [dict(b) for b in m.history[-limit:]]
+    bars = [dict(b) for b in m.history[-(limit if period == "day" else 100000):]]
     if m.open is not None and m.phase != "CLOSED" or (m.phase == "CLOSED" and m.open is not None and
                                                          (not bars or bars[-1]["date"] != m.date)):
         c = m.last_or_prev()
         bars.append({"date": m.date, "open": m.open / 100.0, "high": (m.high or c) / 100.0,
                      "low": (m.low or c) / 100.0, "close": c / 100.0, "volume": m.volume,
                      "amount": round(m.amount, 2), "sim": True, "live": True})
+    if period in ("week", "month"):
+        bars = _agg_bars(bars, period)[-limit:]
     return bars
 
 
 def flow(eng: SimEngine, sym: str) -> dict[str, Any]:
-    """资金流向（按单笔主动成交金额分级）+ 参与者结构 + 对手盘容量."""
+    """资金流向：按单笔主动成交金额分级（超大单≥100万、大单20-100万、中单4-20万、小单<4万）.
+
+    只用逐笔成交的金额和主动方向统计，和行情软件的口径一样，不包含任何账户身份。
+    """
     m = eng.markets[sym]
     buckets = []
     names = {"super": "超大单", "large": "大单", "medium": "中单", "small": "小单"}
     for k in ("super", "large", "medium", "small"):
         b, s = m.flow[k]
         buckets.append({"key": k, "name": names[k], "buy": round(b, 0), "sell": round(s, 0), "net": round(b - s, 0)})
-    shares = m.participant_shares()
-    parts = []
-    for c in ("R", "Q", "I", "H", "U"):
-        parts.append({"cls": c, "name": CLASS_CN[c], "share": round(shares.get(c, 0.0) * 100, 1),
-                      "amount": round(m.class_amt[c], 0)})
-    return {"symbol": sym, "buckets": buckets, "participants": parts, "counterparties": counterparties(eng, sym),
-            "targets": dict(zip("RQIH", [round(x * 100) for x in m.calib["shares_target"]]))}
+    main_net = buckets[0]["net"] + buckets[1]["net"]
+    hist = [{"date": b["date"], "main_net": b.get("main_net", 0.0)} for b in m.history if b.get("sim")][-20:]
+    return {"symbol": sym, "buckets": buckets, "main_net": main_net, "history": hist}
 
 
-def counterparties(eng: SimEngine, sym: str) -> list[dict[str, Any]]:
+def chips(eng: SimEngine, sym: str) -> dict[str, Any]:
+    """筹码分布：只用日K的量价与流通股本按换手衰减算法估算（见 chips.py），不读取真实持仓."""
     m = eng.markets[sym]
-    P = m.mid_c() / 100.0
-    reg = eng.regulator
-    out = []
-    for a in m.agents:
-        if isinstance(a, RetailPopulation):
-            n = a.n
-            holders = sum(1 for i in range(0, n, max(1, n // 2000)) if a.old[i] + a.new[i] > 0)
-            sample = len(range(0, n, max(1, n // 2000)))
-            old = sum(a.old)
-            new = sum(a.new)
-            cash = sum(a.cash)
-            out.append({"id": "散户群体", "cls": "R", "accounts": n, "holders_pct": round(holders / sample * 100, 1),
-                        "sellable_shares": old, "locked_today": new, "cash": round(cash, 0),
-                        "note": f"今日买入 {new // 100} 手锁定（T+1），可卖 {old // 100} 手",
-                        "activity": dict(a.activity_log)})
-        elif isinstance(a, (QuantMM, QuantAlpha)):
-            h = a.acct.h(sym)
-            inv = h.old + h.new
-            out.append({"id": f"量化{a.aid.split('.')[0]}", "cls": "Q", "role": "做市" if isinstance(a, QuantMM) else "短线",
-                        "inventory_pct": round(inv / max(1, a.base_inv) * 100, 0),
-                        "cash": round(a.acct.free_cash, 0), "level": reg.level_of(a.aid),
-                        "restricted": a.restricted,
-                        "note": f"底仓 {a.base_inv // 100} 手，当前 {inv // 100} 手，可卖 {h.sellable // 100} 手"})
-        elif isinstance(a, Institution):
-            p = a.parent
-            out.append({"id": f"机构{a.aid.split('.')[0]}", "cls": "I", "cash": round(a.acct.free_cash, 0),
-                        "holding": a.acct.h(sym).total,
-                        "parent": None if p is None else {
-                            "side": "买" if p["side"] == BUY else "卖", "qty": p["qty"] // 100,
-                            "done": p["done"] // 100, "reason": p["reason"]},
-                        "level": reg.level_of(a.aid), "restricted": a.restricted})
-        elif isinstance(a, HotMoney):
-            cap = a.acct.cash + a.acct.h(sym).total * P
-            out.append({"id": f"游资{a.aid.split('.')[0]}", "cls": "H", "state": a.state, "cash": round(a.acct.free_cash, 0),
-                        "capital": round(cap, 0), "holding": a.acct.h(sym).total,
-                        "used_pct": round((1 - a.acct.free_cash / max(1.0, cap)) * 100, 0),
-                        "level": reg.level_of(a.aid), "restricted": a.restricted, "caution": a.caution})
+    bars = [b for b in m.history]
+    if m.open is not None and (not bars or bars[-1]["date"] != m.date):
+        c = m.last_or_prev()
+        bars.append({"date": m.date, "open": m.open / 100.0, "high": (m.high or c) / 100.0,
+                     "low": (m.low or c) / 100.0, "close": c / 100.0, "volume": m.volume, "amount": m.amount})
+    key = (len(bars), bars[-1]["date"] if bars else "", round(bars[-1]["close"], 2) if bars else 0.0,
+           bars[-1].get("volume", 0) if bars else 0)
+    cache = eng.__dict__.setdefault("_chips_cache", {})
+    hit = cache.get(sym)
+    if hit is None or hit[0] != key:
+        d = CH.build(bars, m.spec.float_shares, m.spec.board)
+        cache[sym] = (key, d)
+    else:
+        d = hit[1]
+    price = m.last_or_prev() / 100.0
+    out = d.summary(price)
+    out.update({"symbol": sym, "date": m.date, "price": round(price, 2)})
+    return out
+
+
+def profile(eng: SimEngine, sym: str) -> dict[str, Any]:
+    """简况：公司与股东信息（公开信息口径）."""
+    m = eng.markets[sym]
+    sp = m.spec
+    hp = getattr(eng, "holder_profiles", {}).get(sym) or {}
+    plans = [a for a in m.announcements if a.get("kind") in ("减持计划", "减持进展", "减持完成", "解禁")]
+    return {
+        "symbol": sym, "code": sp.code, "name": sp.name, "sector": sp.sector, "board_cn": R.BOARD_CN[sp.board],
+        "exchange": sp.exchange, "float_shares": sp.float_shares,
+        "total_shares": hp.get("total_shares"), "listing_date": hp.get("listing_date"),
+        "ipo_price": hp.get("ipo_price"), "bps": hp.get("bps"), "eps": hp.get("eps"),
+        "controller": hp.get("controller"), "holders_count": hp.get("holders_count"),
+        "holders_count_date": hp.get("holders_count_date"),
+        "top_float_holders": hp.get("top_float_holders", [])[:10],
+        "source": hp.get("source"), "plans": list(reversed(plans))[:20],
+    }
+
+
+def minute5(eng: SimEngine, sym: str) -> dict[str, Any]:
+    """五日分时：最近 4 个已收盘交易日 + 今日."""
+    m = eng.markets[sym]
+    days = [dict(d) for d in m.minute_hist][-4:]
+    today = minute(eng, sym)
+    days.append({"date": m.date, "prev_close": today["prev_close"], "points": today["points"]})
+    return {"symbol": sym, "days": days}
+
+
+def _agg_bars(bars: list[dict[str, Any]], period: str) -> list[dict[str, Any]]:
+    import datetime as _dt
+    out: list[dict[str, Any]] = []
+    cur_key = None
+    for b in bars:
+        d = _dt.date.fromisoformat(b["date"])
+        k = (d.isocalendar()[0], d.isocalendar()[1]) if period == "week" else (d.year, d.month)
+        if k != cur_key:
+            out.append(dict(b))
+            cur_key = k
+        else:
+            a = out[-1]
+            a["high"] = max(a["high"], b["high"])
+            a["low"] = min(a["low"], b["low"])
+            a["close"] = b["close"]
+            a["volume"] = a.get("volume", 0) + b.get("volume", 0)
+            a["amount"] = a.get("amount", 0.0) + b.get("amount", 0.0)
+            a["date"] = b["date"]
+            a["sim"] = a.get("sim", False) or b.get("sim", False)
+            a["live"] = b.get("live", False)
     return out
 
 
@@ -254,18 +286,9 @@ def regulation(eng: SimEngine) -> dict[str, Any]:
     lvl = reg.level_of("U")
     restricted = [{"symbol": s, "name": eng.markets[s].spec.name if s in eng.markets else s, "until_day": d + 1}
                   for (o, s), d in reg.restrict.items() if o == "U" and d >= eng.day_index]
-    names = {"Q": "量化", "H": "游资", "I": "机构", "U": "本账户"}
-    market_cases = []
-    for c in reg.cases[-120:]:
-        if c["owner"] == "U":
-            continue
-        x = dict(c)
-        x["owner"] = f"{names.get(c['owner_cls'], c['owner_cls'])}席位{c['owner'].split('.')[0][1:]}"
-        market_cases.append(x)
     return {
         "user": {"level": lvl, "measure": None if lvl < 0 else ["口头警示", "书面警示", "列为重点监控账户", "限制账户交易"][lvl],
                  "cases": [c for c in reg.cases if c["owner"] == "U"][-50:], "restricted": restricted},
-        "market_cases": list(reversed(market_cases))[:60],
         "announcements": list(reversed(reg.announcements))[:40],
         "alerts": list(reversed(list(reg.alerts)))[:60],
         "rules": rule_summary(),

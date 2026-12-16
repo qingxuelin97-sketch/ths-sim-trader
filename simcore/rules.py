@@ -214,6 +214,16 @@ def clock_str(t: float) -> str:
     return f"{s // 3600:02d}:{(s % 3600) // 60:02d}:{s % 60:02d}"
 
 
+def slot5(t: float) -> Optional[int]:
+    """5-minute slot 0..47 of the trading session (sim clock skips lunch); None before 09:30.
+
+    Slot 0 = 09:30–09:35 … 23 = 11:25–11:30, 24 = 13:00–13:05 … 47 = 14:55–15:00 (incl. 收盘集合竞价).
+    """
+    if t < T_0930:
+        return None
+    return max(0, min(47, int((t - T_0930) // 300)))
+
+
 def minute_index(t: float) -> int:
     """Index into the 241-point THS 分时 axis.
 

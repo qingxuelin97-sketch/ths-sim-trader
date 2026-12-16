@@ -1,0 +1,420 @@
+{
+ "generated_at": "2026-12-16 23:12:45",
+ "window_days": 120,
+ "sources": {
+  "daily": "data/kline_cache/<sym>_1d.json（真实日K，前复权处理除权）",
+  "intraday": "data/real_intraday/<sym>_5m.json（新浪财经5分钟K线，约21个交易日）"
+ },
+ "per_stock": {
+  "sh600519": {
+   "name": "贵州茅台",
+   "board": "MAIN",
+   "daily": {
+    "n": 120,
+    "sigma": 0.014550648021501739,
+    "range_mean": 0.02062619427193095,
+    "range_median": 0.018906779369824427,
+    "range_p90": 0.031200055590299557,
+    "range_over_sigma": 1.4175447197575857,
+    "gap_abs_mean": 0.0041064016513956214,
+    "body_over_range": 0.5000577195156488,
+    "range_acf1": 0.26354272701533893,
+    "range_volume_corr": 0.8074631317077582,
+    "limit_up_close_pct": 0.0,
+    "limit_dn_close_pct": 0.0
+   },
+   "intraday": {
+    "n_days": 21,
+    "first5_vol_pct": 8.47,
+    "first30_range_share": 0.647,
+    "high_in_first30_pct": 28.6,
+    "low_in_first30_pct": 61.9
+   }
+  },
+  "sz000001": {
+   "name": "平安银行",
+   "board": "MAIN",
+   "daily": {
+    "n": 120,
+    "sigma": 0.011182130984929387,
+    "range_mean": 0.018723090031753035,
+    "range_median": 0.01800118040527248,
+    "range_p90": 0.027642276422764213,
+    "range_over_sigma": 1.6743758463379572,
+    "gap_abs_mean": 0.002383295845639197,
+    "body_over_range": 0.4641397283156662,
+    "range_acf1": 0.24565757553490494,
+    "range_volume_corr": 0.6500492803901333,
+    "limit_up_close_pct": 0.0,
+    "limit_dn_close_pct": 0.0
+   },
+   "intraday": {
+    "n_days": 21,
+    "first5_vol_pct": 8.15,
+    "first30_range_share": 0.714,
+    "high_in_first30_pct": 52.4,
+    "low_in_first30_pct": 33.3
+   }
+  },
+  "sh600036": {
+   "name": "招商银行",
+   "board": "MAIN",
+   "daily": {
+    "n": 120,
+    "sigma": 0.011902846407864792,
+    "range_mean": 0.018262206852977598,
+    "range_median": 0.017134179066802025,
+    "range_p90": 0.02682798527090994,
+    "range_over_sigma": 1.53427224272262,
+    "gap_abs_mean": 0.003370507597775694,
+    "body_over_range": 0.45349703753739923,
+    "range_acf1": 0.25324780010305814,
+    "range_volume_corr": 0.6899887418088737,
+    "limit_up_close_pct": 0.0,
+    "limit_dn_close_pct": 0.0
+   },
+   "intraday": {
+    "n_days": 21,
+    "first5_vol_pct": 7.34,
+    "first30_range_share": 0.629,
+    "high_in_first30_pct": 38.1,
+    "low_in_first30_pct": 33.3
+   }
+  },
+  "sz300750": {
+   "name": "宁德时代",
+   "board": "CHINEXT",
+   "daily": {
+    "n": 120,
+    "sigma": 0.027904012003117817,
+    "range_mean": 0.035679291768683855,
+    "range_median": 0.03063760474069713,
+    "range_p90": 0.05916140149339467,
+    "range_over_sigma": 1.278643793756155,
+    "gap_abs_mean": 0.008215091905978834,
+    "body_over_range": 0.5027594968860386,
+    "range_acf1": 0.3028014935029371,
+    "range_volume_corr": 0.7393735249803799,
+    "limit_up_close_pct": 0.0,
+    "limit_dn_close_pct": 0.0
+   },
+   "intraday": {
+    "n_days": 21,
+    "first5_vol_pct": 9.09,
+    "first30_range_share": 0.666,
+    "high_in_first30_pct": 47.6,
+    "low_in_first30_pct": 61.9
+   }
+  },
+  "sh688981": {
+   "name": "中芯国际",
+   "board": "STAR",
+   "daily": {
+    "n": 120,
+    "sigma": 0.03784835301605312,
+    "range_mean": 0.05224548418149051,
+    "range_median": 0.04391679542645255,
+    "range_p90": 0.08980115458627341,
+    "range_over_sigma": 1.3803898985863652,
+    "gap_abs_mean": 0.01234220721113509,
+    "body_over_range": 0.5105115124529562,
+    "range_acf1": 0.4270069807828338,
+    "range_volume_corr": 0.7853567310344405,
+    "limit_up_close_pct": 0.0,
+    "limit_dn_close_pct": 0.0
+   },
+   "intraday": {
+    "n_days": 21,
+    "first5_vol_pct": 8.7,
+    "first30_range_share": 0.672,
+    "high_in_first30_pct": 28.6,
+    "low_in_first30_pct": 47.6
+   }
+  },
+  "sh688256": {
+   "name": "寒武纪-U",
+   "board": "STAR",
+   "daily": {
+    "n": 120,
+    "sigma": 0.04846553386653952,
+    "range_mean": 0.066814662887711,
+    "range_median": 0.06405503971456758,
+    "range_p90": 0.10140000000000003,
+    "range_over_sigma": 1.3786016073133505,
+    "gap_abs_mean": 0.016584052750283285,
+    "body_over_range": 0.45860271743635045,
+    "range_acf1": 0.3441181771502002,
+    "range_volume_corr": 0.7505132132640788,
+    "limit_up_close_pct": 0.0,
+    "limit_dn_close_pct": 0.0
+   },
+   "intraday": {
+    "n_days": 21,
+    "first5_vol_pct": 9.74,
+    "first30_range_share": 0.659,
+    "high_in_first30_pct": 23.8,
+    "low_in_first30_pct": 61.9
+   }
+  },
+  "sz300059": {
+   "name": "东方财富",
+   "board": "CHINEXT",
+   "daily": {
+    "n": 120,
+    "sigma": 0.02260324941982515,
+    "range_mean": 0.02655416489587795,
+    "range_median": 0.020899078166109475,
+    "range_p90": 0.04718981972428423,
+    "range_over_sigma": 1.1747941370141004,
+    "gap_abs_mean": 0.0049291594467062595,
+    "body_over_range": 0.44872279538212917,
+    "range_acf1": 0.3171717680356472,
+    "range_volume_corr": 0.8197793215425473,
+    "limit_up_close_pct": 0.0,
+    "limit_dn_close_pct": 0.0
+   },
+   "intraday": {
+    "n_days": 21,
+    "first5_vol_pct": 7.78,
+    "first30_range_share": 0.542,
+    "high_in_first30_pct": 28.6,
+    "low_in_first30_pct": 42.9
+   }
+  },
+  "sz002594": {
+   "name": "比亚迪",
+   "board": "MAIN",
+   "daily": {
+    "n": 120,
+    "sigma": 0.017790352266670157,
+    "range_mean": 0.025046369710212475,
+    "range_median": 0.022400980556302172,
+    "range_p90": 0.0394901274681331,
+    "range_over_sigma": 1.4078624939392745,
+    "gap_abs_mean": 0.004546415728140555,
+    "body_over_range": 0.4891411562765395,
+    "range_acf1": 0.3257681389106771,
+    "range_volume_corr": 0.8209651757048068,
+    "limit_up_close_pct": 0.0,
+    "limit_dn_close_pct": 0.0
+   },
+   "intraday": {
+    "n_days": 21,
+    "first5_vol_pct": 8.9,
+    "first30_range_share": 0.652,
+    "high_in_first30_pct": 42.9,
+    "low_in_first30_pct": 42.9
+   }
+  },
+  "sz002230": {
+   "name": "科大讯飞",
+   "board": "MAIN",
+   "daily": {
+    "n": 120,
+    "sigma": 0.01910680606985081,
+    "range_mean": 0.02729492286671148,
+    "range_median": 0.024969228603571175,
+    "range_p90": 0.04452743464521701,
+    "range_over_sigma": 1.4285445074873575,
+    "gap_abs_mean": 0.00569512818815074,
+    "body_over_range": 0.4842089730864798,
+    "range_acf1": 0.4259563491419216,
+    "range_volume_corr": 0.7046838251672923,
+    "limit_up_close_pct": 0.0,
+    "limit_dn_close_pct": 0.0
+   },
+   "intraday": {
+    "n_days": 21,
+    "first5_vol_pct": 8.51,
+    "first30_range_share": 0.596,
+    "high_in_first30_pct": 66.7,
+    "low_in_first30_pct": 23.8
+   }
+  },
+  "sh600797": {
+   "name": "浙大网新",
+   "board": "MAIN",
+   "daily": {
+    "n": 120,
+    "sigma": 0.03134490884902898,
+    "range_mean": 0.040104898122227166,
+    "range_median": 0.034854212346338065,
+    "range_p90": 0.07109004739336496,
+    "range_over_sigma": 1.279470880435167,
+    "gap_abs_mean": 0.007663340184992147,
+    "body_over_range": 0.47766594740761925,
+    "range_acf1": 0.5026036591377415,
+    "range_volume_corr": 0.7098954760950097,
+    "limit_up_close_pct": 4.166666666666666,
+    "limit_dn_close_pct": 0.0
+   },
+   "intraday": {
+    "n_days": 20,
+    "first5_vol_pct": 19.2,
+    "first30_range_share": 0.715,
+    "high_in_first30_pct": 55.0,
+    "low_in_first30_pct": 55.0
+   }
+  },
+  "sz000721": {
+   "name": "西安饮食",
+   "board": "MAIN",
+   "daily": {
+    "n": 120,
+    "sigma": 0.03585473216146417,
+    "range_mean": 0.04100694499944668,
+    "range_median": 0.03492632206197224,
+    "range_p90": 0.07730263157894733,
+    "range_over_sigma": 1.1436968714417002,
+    "gap_abs_mean": 0.010358133781152464,
+    "body_over_range": 0.4330515540904431,
+    "range_acf1": 0.3301450078010309,
+    "range_volume_corr": 0.5543154271193833,
+    "limit_up_close_pct": 6.666666666666667,
+    "limit_dn_close_pct": 0.0
+   },
+   "intraday": {
+    "n_days": 17,
+    "first5_vol_pct": 22.19,
+    "first30_range_share": 0.675,
+    "high_in_first30_pct": 64.7,
+    "low_in_first30_pct": 47.1
+   }
+  },
+  "sz000521": {
+   "name": "长虹美菱",
+   "board": "MAIN",
+   "daily": {
+    "n": 120,
+    "sigma": 0.034849392891698694,
+    "range_mean": 0.036982842735183964,
+    "range_median": 0.023208070931388748,
+    "range_p90": 0.08779443254817991,
+    "range_over_sigma": 1.0612191394586237,
+    "gap_abs_mean": 0.01160175186433015,
+    "body_over_range": 0.5057486611485169,
+    "range_acf1": 0.7620920945104618,
+    "range_volume_corr": 0.6832817958417909,
+    "limit_up_close_pct": 7.5,
+    "limit_dn_close_pct": 0.0
+   },
+   "intraday": {
+    "n_days": 21,
+    "first5_vol_pct": 24.6,
+    "first30_range_share": 0.725,
+    "high_in_first30_pct": 66.7,
+    "low_in_first30_pct": 66.7
+   }
+  }
+ },
+ "intraday_pooled": {
+  "n_days": 247,
+  "vol_share": [
+   11.693,
+   4.894,
+   3.709,
+   3.748,
+   3.067,
+   2.661,
+   2.565,
+   2.445,
+   2.122,
+   1.778,
+   1.715,
+   1.575,
+   1.747,
+   1.496,
+   1.454,
+   1.351,
+   1.333,
+   1.229,
+   1.244,
+   1.203,
+   1.156,
+   1.374,
+   1.385,
+   1.33,
+   2.776,
+   1.742,
+   1.629,
+   1.622,
+   1.505,
+   1.437,
+   1.703,
+   1.432,
+   1.348,
+   1.344,
+   1.342,
+   1.296,
+   1.54,
+   1.427,
+   1.446,
+   1.411,
+   1.34,
+   1.437,
+   1.618,
+   1.668,
+   1.963,
+   2.395,
+   3.262,
+   3.043
+  ],
+  "absr_over_range": [
+   0.232,
+   0.1196,
+   0.0975,
+   0.1193,
+   0.0975,
+   0.0886,
+   0.0941,
+   0.0816,
+   0.0727,
+   0.0697,
+   0.0645,
+   0.0617,
+   0.0714,
+   0.0552,
+   0.0629,
+   0.0672,
+   0.0749,
+   0.0531,
+   0.0567,
+   0.0521,
+   0.0529,
+   0.0657,
+   0.0598,
+   0.0565,
+   0.1026,
+   0.0682,
+   0.0666,
+   0.0707,
+   0.0669,
+   0.0623,
+   0.0608,
+   0.0598,
+   0.0591,
+   0.0399,
+   0.0534,
+   0.0532,
+   0.0549,
+   0.0605,
+   0.0512,
+   0.0524,
+   0.0541,
+   0.0494,
+   0.0501,
+   0.0469,
+   0.0538,
+   0.0511,
+   0.0607,
+   0.0596
+  ],
+  "first5_vol_pct": 11.69,
+  "last10_vol_pct": 6.31,
+  "first30_range_share": 0.657,
+  "high_in_first30_pct": 44.9,
+  "low_in_first30_pct": 48.2,
+  "high_in_last30_pct": 11.3,
+  "low_in_last30_pct": 12.6
+ }
+}

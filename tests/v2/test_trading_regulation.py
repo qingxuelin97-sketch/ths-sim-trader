@@ -182,7 +182,17 @@ def test_api_smoke():
         assert c.post("/api/order", json={"symbol": "000001", "side": "SELL", "type": "LIMIT",
                                           "price": 11.0, "qty": 100}).status_code == 400
         f = c.get("/api/flow/sz000001").json()
-        assert {p["cls"] for p in f["participants"]} >= {"R", "Q", "I", "H"}
-        assert c.get("/api/regulation").json()["rules"]
+        assert len(f["buckets"]) == 4 and "main_net" in f
+        # 没有上帝视角：接口里看不到对手方身份、资金、持仓或对手方监管案例
+        assert "participants" not in f and "counterparties" not in f and "targets" not in f
+        assert all("cls" not in t for t in c.get("/api/ticks/sz000001").json())
+        reg = c.get("/api/regulation").json()
+        assert reg["rules"] and "market_cases" not in reg
+        ch = c.get("/api/chips/sz000001").json()
+        assert 0 <= ch["profit_ratio"] <= 100 and ch["bins"] and ch["cost_90"][0] <= ch["avg_cost"] <= ch["cost_90"][1]
+        assert c.get("/api/kline/sh600519?period=week").json()[-1]["live"]
+        assert c.get("/api/kline/sh600519?period=month&limit=12").json()[-1]["live"]
+        assert c.get("/api/minute5/sz000001").json()["days"][-1]["points"]
+        assert c.get("/api/profile/sz000001").json()["name"] == "平安银行"
         with c.websocket_connect("/ws") as ws:
             ws.send_text('{"sub": "sh600519"}')

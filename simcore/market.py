@@ -37,8 +37,8 @@ if TYPE_CHECKING:
     from .agents import Agent
     from .engine import SimEngine
 
-CLASSES = ("R", "Q", "I", "H", "U")
-CLASS_CN = {"R": "散户", "Q": "量化", "I": "机构", "H": "游资", "U": "本账户"}
+CLASSES = ("R", "Q", "I", "H", "G", "U")
+CLASS_CN = {"R": "散户", "Q": "量化", "I": "机构", "H": "游资", "G": "产业资本/股东", "U": "本账户"}
 
 
 def size_bucket(amount: float) -> str:
@@ -79,9 +79,18 @@ class StockMarket:
         self.S = 0.0            # fast signed-flow memory (shares)
         self.S_slow = 0.0       # slow signed-flow memory (shares)
         self.attention = 1.0
+        # daily volatility regime (see evidence.VOL_REGIME_*); starts from the real recent regime
+        self.vol_z = spec.regime_z0
+        self.v_day = 1.0
+        self.gap_frac = spec.gap_frac           # overnight s.d. as a fraction of σ (from real gaps)
+        self._var_i = 0.0                       # idiosyncratic intraday latent variance for the day
+        self.u = 0.0                            # intraday sentiment (OU, mean-reverting, log units)
+        self._close_latent = lp                 # latent level at the last close (for the open anchor)
+        self.open_anchor_c = float(self.prev_close)
         self.news: list[dict] = []
         self.announcements: list[dict] = []
         self.history: list[dict] = list(spec.history)   # daily bars, real then simulated
+        self.minute_hist: deque = deque(maxlen=5)        # past days' minute lines for 五日分时
 
     # ------------------------------------------------------------------ state
     def _reset_day_state(self) -> None:
@@ -142,8 +151,17 @@ class StockMarket:
         return max(-band, min(band, x))
 
     def centre_c(self) -> float:
-        """Latent-liquidity centre in cents (see module docstring)."""
-        return math.exp(self.belief) * 100.0 * (1.0 + self.impact_frac())
+        """Latent-liquidity centre in cents (see module docstring); u = intraday sentiment swing."""
+        return math.exp(self.belief + self.u) * 100.0 * (1.0 + self.impact_frac())
+
+    def latent_level(self) -> float:
+        return self.belief + self.u + math.log(max(1e-6, 1.0 + self.impact_frac()))
+
+    def auction_anchor_c(self) -> float:
+        """Where opening-auction orders centre: the previous close moved by the overnight change
+        in the latent state (news, market factor) — real auctions take the last close as their
+        reference, so a close that sat away from consensus does not snap back at the open."""
+        return self.open_anchor_c
 
     def microprice_c(self) -> float:
         b, a = self.book.best_bid(), self.book.best_ask()
@@ -159,8 +177,15 @@ class StockMarket:
         return c["h0_c"] if c else 1.0
 
     def mm_centre_c(self) -> float:
-        """Market makers quote around the micro-price, with only a light pull to the latent centre."""
-        return 0.85 * self.microprice_c() + 0.15 * self.centre_c()
+        """Market makers quote between the micro-price and their fair-value estimate (latent centre)."""
+        micro = self.microprice_c()
+        cen = self.centre_c()
+        # after a jump in fair value (news, market move) market makers reprice at once: the further
+        # the book is from fair value, the less weight its micro-price keeps
+        sig5 = self.sigma * math.sqrt(300.0 / 14400.0)
+        gap = abs(math.log(max(1.0, micro) / max(1.0, cen)))
+        w = ev.MM_MICRO_WEIGHT * math.exp(-gap / max(1e-6, 2.0 * sig5))
+        return w * micro + (1.0 - w) * cen
 
     def quote_centre_c(self) -> float:
         w = ev.MICROPRICE_WEIGHT
@@ -266,12 +291,11 @@ class StockMarket:
         return 1e4 / max(1.0, self.mid_c())
 
     def u_shape(self) -> float:
-        if self.t < R.T_0930:
+        """Agent activity multiplier from the real 5-minute volume profile (mean 1 over the session)."""
+        k = R.slot5(self.t)
+        if k is None:
             return 1.0
-        k = int((self.t - R.T_0930) // 1800)
-        k = max(0, min(7, k))
-        w = ev.INTRADAY_U
-        return w[k] * len(w) / sum(w)
+        return ev.INTRADAY_ACTIVITY[k]
 
     # ------------------------------------------------------------ order entry
     def new_oid(self) -> int:
@@ -456,8 +480,17 @@ class StockMarket:
                     self._finish(o, "filled")
         if aggressor is not None and fills:
             q = sum(f.qty for f in fills)
-            self.S += aggressor.side * q
-            self.S_slow += aggressor.side * q
+            # Trades that close a gap between the visible price and the consensus consume stale
+            # visible liquidity rather than latent liquidity: they move the price, not the
+            # consensus ([DONIER-2015] latent vs visible book).  Trades away from consensus
+            # (a metaorder pushing price) count fully.
+            w = 1.0
+            gap = self.consensus_gap()
+            if (aggressor.side == BUY and gap < 0) or (aggressor.side == SELL and gap > 0):
+                scale = max(2.0 / max(1.0, self.mid_c()), 0.1 * self.sigma)
+                w = 1.0 - 0.8 * min(1.0, abs(gap) / (3.0 * scale))
+            self.S += aggressor.side * q * w
+            self.S_slow += aggressor.side * q * w
             b = size_bucket(agg_amt)
             self.flow[b][0 if aggressor.side == BUY else 1] += agg_amt
             self.tape.append((self.t, fills[-1].price, q, aggressor.side, aggressor.cls))
@@ -598,13 +631,19 @@ class StockMarket:
         if self.phase == "CLOSED":
             return
         self._cache = {}
-        # latent dynamics
-        sig_tot = 0.85 * self.sigma
-        sm = self.eng.sigma_market
-        sig_i = math.sqrt(max(1e-8, sig_tot * sig_tot - (self.spec.beta * sm) ** 2))
-        per_sec = 1.0 / R.DAY_END
-        dW = self.rng.gauss(0.0, 1.0) * sig_i * math.sqrt(dt * per_sec)
+        # latent dynamics: variance follows the real intraday U-profile (evidence.INTRADAY_VAR_W)
+        k = R.slot5(self.t)
+        if k is not None and self.phase in ("CONTINUOUS", "CLOSE_AUCTION"):
+            w = ev.INTRADAY_VAR_W[k] / 300.0
+            dW = self.rng.gauss(0.0, 1.0) * math.sqrt(self._var_i * w * dt)
+        else:
+            dW = 0.0
         d_pub = self.spec.beta * d_market + dW
+        # intraday sentiment: Ornstein–Uhlenbeck, e-folding 30 min, s.d. from the real variance ratio
+        if self.spec.noise_frac > 0 and k is not None and self.phase == "CONTINUOUS":
+            a = math.exp(-dt / ev.SENTIMENT_TAU_SEC)
+            s_u = self.spec.noise_frac * ev.LATENT_VOL_FRACTION * self.sigma * self.v_day
+            self.u = self.u * a + math.sqrt(max(0.0, 1.0 - a * a)) * s_u * self.rng.gauss(0.0, 1.0)
         self.fv += d_pub
         self.belief += d_pub
         # private information slowly becomes public (fv → belief over days)
@@ -639,20 +678,45 @@ class StockMarket:
         for a in self.agents:
             a.on_news(self, jump)
 
+    def inject_public(self, jump: float, attention: float = 1.0) -> None:
+        """A public announcement (e.g. 减持计划): consensus and value move at once."""
+        self.fv += jump
+        self.belief += jump
+        self.attention += attention
+        for a in self.agents:
+            a.on_news(self, jump)
+
     # --------------------------------------------------------------- day roll
     def start_day(self, day_index: int, date: str, overnight_market: float) -> None:
         self.day_index = day_index
         self.date = date
         self._reset_day_state()
         self.dn, self.up = R.price_limits(self.prev_close, self.spec.board)
-        sm = self.eng.sigma_market
-        sig_i = math.sqrt(max(1e-8, (0.45 * self.sigma) ** 2 - (self.spec.beta * sm * 0.4) ** 2))
-        d = self.spec.beta * overnight_market + self.rng.gauss(0.0, sig_i)
+        # daily volatility regime: AR(1) in log-vol, part common to the market
+        phi, sd = ev.VOL_REGIME_PHI, ev.VOL_REGIME_SD
+        if day_index > 0 or getattr(self, "_regime_started", False):
+            eps = 0.6 * self.eng.regime_shock + 0.8 * self.rng.gauss(0.0, 1.0)
+            self.vol_z = phi * self.vol_z + math.sqrt(1.0 - phi * phi) * eps
+        self._regime_started = True
+        self.v_day = math.exp(sd * self.vol_z - sd * sd)
+        sig = ev.LATENT_VOL_FRACTION * self.sigma * self.v_day
+        g = self.gap_frac
+        sm, gm, vm = self.eng.sigma_market, self.eng.gap_frac_market, self.eng.v_market
+        b = self.spec.beta
+        # intraday idiosyncratic latent variance (market part arrives through d_market)
+        tot_intra = sig * sig * (1.0 - g * g)
+        mkt_intra = (b * sm * vm) ** 2 * (1.0 - gm * gm)
+        self._var_i = max(0.15 * tot_intra, tot_intra - mkt_intra)
+        # overnight: the gap s.d. matches the stock's real |open/prev_close − 1|
+        tot_gap = (g * sig) ** 2
+        var_gap_i = max(0.15 * tot_gap, tot_gap - (b * gm * sm * vm) ** 2)
+        d = b * overnight_market + self.rng.gauss(0.0, math.sqrt(var_gap_i))
         self.fv += d
         self.belief += d
         self.S = 0.0                      # transient impact does not survive the night
         self.S_slow *= math.exp(-3 * 3600.0 / ev.IMPACT_SLOW_MEMORY_SEC)
         self.attention = 1.0 + (self.attention - 1.0) * 0.5
+        self.open_anchor_c = self.prev_close * math.exp(self.latent_level() - self._close_latent)
         for a in self.agents:
             a.on_day_start(self)
 
@@ -662,9 +726,25 @@ class StockMarket:
             "date": self.date, "open": (self.open or close) / 100.0, "high": (self.high or close) / 100.0,
             "low": (self.low or close) / 100.0, "close": close / 100.0, "volume": self.volume,
             "amount": round(self.amount, 2), "sim": True,
+            "main_net": round(sum(self.flow[k][0] - self.flow[k][1] for k in ("super", "large")), 0),
         }
+        self._close_latent = self.latent_level()
         if not self.suspended:
             self.history.append(bar)
+            pts = []
+            cum_v, cum_a, lastp = 0, 0.0, None
+            for i in range(241):
+                b = self.bars[i]
+                if b is not None:
+                    cum_v += b["v"]
+                    cum_a += b["a"]
+                    lastp = b["c"]
+                if lastp is None:
+                    continue
+                pts.append({"i": i, "price": round(lastp / 100.0, 2),
+                            "avg": round(cum_a / cum_v, 3) if cum_v else round(lastp / 100.0, 2),
+                            "vol": (b["v"] // 100) if b else 0, "amt": round(b["a"], 0) if b else 0.0})
+            self.minute_hist.append({"date": self.date, "prev_close": round(self.prev_close / 100.0, 2), "points": pts})
         for a in self.agents:
             a.on_day_end(self)
         self.prev_close = close

@@ -10,10 +10,13 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from . import chips as CH
 from . import evidence as ev
 from . import rules as R
 from .accounts import Account
-from .agents import (HotMoney, Institution, QuantAlpha, QuantMM, RetailPopulation, UserAgent,
+from .holders import build_holders
+from .retail import RetailPopulation
+from .agents import (HotMoney, Institution, QuantAlpha, QuantMM, UserAgent,
                      lot_of, round_lots)
 from .book import BUY, SELL, Order
 from .market import CLASS_CN, StockMarket
@@ -47,6 +50,10 @@ class SimEngine:
         if symbols:
             self.specs = [s for s in self.specs if s.symbol in symbols]
         self.sigma_market = 0.009
+        self.gap_frac_market = ev.OVERNIGHT_SD_FRAC
+        self.market_z = 0.0             # market volatility regime (AR(1) log-vol)
+        self.v_market = 1.0
+        self.regime_shock = 0.0
         self.M = 0.0                    # market factor (log) since previous close
         self.speed = 1.0
         self.paused = False
@@ -109,7 +116,9 @@ class SimEngine:
         m.agents = []
         # 散户
         n_r = int(min(40000, max(2000, 5 * sR * A / (g * 0.72 * 82_000.0))))
-        retail = RetailPopulation("R", m, random.Random(rng.random()), n_r, g, sR * A)
+        dist = CH.build(spec.history, spec.float_shares, spec.board) if spec.history else None
+        m.chips0 = dist
+        retail = RetailPopulation("R", m, random.Random(rng.random()), n_r, g, sR * A, dist)
         m.agents.append(retail)
         # 量化做市
         vpm = V / 240.0
@@ -133,18 +142,26 @@ class SimEngine:
         n_i = {"large": 12, "mid": 6, "small": 3}[spec.style]
         hold = max(lot, round_lots(spec.board, 20 * sI * V / n_i))
         for k in range(n_i):
-            m.agents.append(Institution(f"I{k + 1}.{spec.code}", m, random.Random(rng.random()), hold, hold * P * 0.6))
-        # 游资
+            m.agents.append(Institution(f"I{k + 1}.{spec.code}", m, random.Random(rng.random()), hold, hold * P * 1.0))
+        # 游资（是否进场按交易日决定，见 _plan_day）
         float_cap = spec.float_shares * P
         n_h = 3 if spec.hot else 1
+        m.hot_today = False
+        m.hot_late_entry = False
         for k in range(n_h):
             cash = min(2e8, max(2e7, 0.005 * float_cap)) * rng.uniform(0.6, 1.4)
             m.agents.append(HotMoney(f"H{k + 1}.{spec.code}", m, random.Random(rng.random()), cash))
+        # 股东：大股东（减持需预披露）与其他产业资本/IPO前股东/个人大户（data/holders 快照）
+        m.agents.extend(build_holders(m, random.Random(rng.random()), dist))
         ua = UserAgent(self.user, self._on_user_event)
         m.agents.append(ua)
         self.user_agents[m.sym] = ua
+        # institutions trade a small cap only now and then: scale by real institutional float holdings
+        from .holders import classify
+        inst_pct = sum(c["pct"] for c in classify(spec) if c["kind"] == "inst")
+        inst_scale = {"large": 1.0, "mid": 0.8, "small": 0.4}[spec.style] * (0.6 if inst_pct < 2.0 else 1.0)
         m.calib = {"g": g, "n_retail": n_r, "h0_c": h0, "shares_target": (sR, sQ, sI, sH),
-                   "n_inst": n_i, "n_hot": n_h}
+                   "n_inst": n_i, "n_hot": n_h, "inst_scale": inst_scale, "inst_top10_pct": round(inst_pct, 2)}
 
     def _plan_day(self, m: StockMarket) -> None:
         """Institution parent orders and the day's news schedule."""
@@ -152,8 +169,19 @@ class SimEngine:
         sR, sQ, sI, sH = m.calib["shares_target"]
         insts = [a for a in m.agents if isinstance(a, Institution)]
         mean_q = 0.037
-        n_p = 2 * sI / mean_q
+        n_p = 2 * sI / mean_q * m.calib.get("inst_scale", 1.0)
         p_each = min(1.0, n_p / max(1, len(insts)))
+        # 主力是否在场：游资按「股票×交易日」进出；多数股票、多数交易日没有游资 [HOT-PRESENCE]
+        hist = m.history[-4:]
+        lim_up_yday = bool(hist) and len(hist) >= 2 and hist[-1]["close"] >= R.price_limits(
+            int(round(hist[-2]["close"] * 100)), m.spec.board)[1] / 100.0 - 0.005
+        r3 = hist[-1]["close"] / hist[0]["close"] - 1.0 if len(hist) >= 4 and hist[0]["close"] > 0 else 0.0
+        stay = ev.HOT_STAY_HOT if m.spec.hot else ev.HOT_STAY_COLD
+        enter = ev.HOT_ENTER_HOT if m.spec.hot else ev.HOT_ENTER_COLD
+        enter *= 1.0 + 2.0 * max(0.0, m.attention - 1.0) + (4.0 if lim_up_yday else 0.0) + 6.0 * max(0.0, r3 - 0.08)
+        p_hot = stay if getattr(m, "hot_today", False) else enter
+        m.hot_today = rng.random() < min(0.95, p_hot)
+        m.hot_late_entry = rng.random() < 0.3
         val = (m.fv - m.belief) / max(1e-6, m.sigma)
         for a in insts:
             if rng.random() > p_each:
@@ -185,7 +213,12 @@ class SimEngine:
     def _start_day(self, first: bool = False) -> None:
         self.t = 0.0
         self.M = 0.0
-        overnight = 0.0 if first else self.rng.gauss(0.0, 0.5 * self.sigma_market)
+        # market volatility regime (shared shock also feeds each stock's regime)
+        phi, sd = ev.VOL_REGIME_PHI, ev.VOL_REGIME_SD
+        self.regime_shock = self.rng.gauss(0.0, 1.0)
+        self.market_z = phi * self.market_z + math.sqrt(1.0 - phi * phi) * self.regime_shock
+        self.v_market = math.exp(sd * self.market_z - sd * sd)
+        overnight = self.rng.gauss(0.0, self.gap_frac_market * self.sigma_market * self.v_market)
         self.M = overnight
         self.regulator.new_day()
         for idx in self.index_state:
@@ -195,7 +228,7 @@ class SimEngine:
                    if a.get("suspend") and a["day"] == self.day_index - 1}
         for m in self.markets.values():
             m.suspended = m.sym in suspend
-            m.start_day(self.day_index, self.date, overnight if not first else 0.0)
+            m.start_day(self.day_index, self.date, overnight)
             for a in self.regulator.announcements:
                 if a["symbol"] == m.sym and a["day"] == self.day_index - 1:
                     m.attention += 1.5
@@ -250,8 +283,10 @@ class SimEngine:
         while remaining > 1e-9 and self.t < R.DAY_END:
             h = min(0.5, remaining, R.DAY_END - self.t)
             prev_phase = R.phase(self.t)
-            if R.phase(self.t + h) == "CONTINUOUS" or prev_phase == "CONTINUOUS":
-                dM = self.rng.gauss(0.0, self.sigma_market * math.sqrt(h / R.DAY_END))
+            k = R.slot5(self.t)
+            if k is not None and prev_phase in ("CONTINUOUS", "CLOSE_AUCTION"):
+                var = (self.sigma_market * self.v_market) ** 2 * (1.0 - self.gap_frac_market ** 2)
+                dM = self.rng.gauss(0.0, math.sqrt(var * ev.INTRADAY_VAR_W[k] / 300.0 * h))
             else:
                 dM = 0.0
             self.M += dM
