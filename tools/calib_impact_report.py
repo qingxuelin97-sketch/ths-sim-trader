@@ -2,6 +2,8 @@ import json, glob, math, statistics as st, sys
 rows=[]
 for f in glob.glob(sys.argv[1]): rows+=json.load(open(f))
 print('n rows',len(rows))
+if not rows:
+    sys.exit('no result rows yet')
 meta=[r for r in rows if r['kind']=='meta']
 fr=sorted({r['f'] for r in meta})
 xs=[];ys=[]
@@ -12,7 +14,10 @@ for f in fr:
     po=[st.mean(r['post'][i] for r in rr) for i in range(3)]
     print('%.3f %3d   %.3f ± %.3f   %.3f  %.3f  %.3f   %.2f   %.3f'%(f,len(rr),mp,se,po[0],po[1],po[2],po[2]/mp, 0.75*math.sqrt(f)))
     xs.append(math.log(f)); ys.append(math.log(max(1e-4,mp)))
-n=len(xs); mx=sum(xs)/n; my=sum(ys)/n
+n=len(xs)
+if n < 2:
+    sys.exit(0)
+mx=sum(xs)/n; my=sum(ys)/n
 slope=sum((x-mx)*(y-my) for x,y in zip(xs,ys))/sum((x-mx)**2 for x in xs)
 print('log-log slope %.3f, implied Y %.2f'%(slope, math.exp(my-slope*mx)))
 print('passive scenarios (mid change in σ units at +10s, +60s, +300s, +900s); size q/V')
