@@ -1,0 +1,13 @@
+{
+  "session_id": "REC-20261211-132949-1013B",
+  "symbols": [
+    "sh600519"
+  ],
+  "frame_count": 1,
+  "started_at": 1797024589.2247612,
+  "ended_at": 1797024589.2279644,
+  "duration_sec": 0.0,
+  "file_size_bytes": 485,
+  "note": "live-rest",
+  "source_mode": "LIVE"
+}

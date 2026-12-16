@@ -1,0 +1,14 @@
+{
+  "session_id": "REC-20261203-174556-BDB79",
+  "symbols": [
+    "sh600519",
+    "sz000158"
+  ],
+  "frame_count": 2,
+  "started_at": 1796348756.3948207,
+  "ended_at": 1796348760.633701,
+  "duration_sec": 4.24,
+  "file_size_bytes": 1439,
+  "note": "09:45-live-sample",
+  "source_mode": "LIVE"
+}

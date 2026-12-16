@@ -1,0 +1,13 @@
+{
+  "session_id": "REC-20261210-184530-158D0",
+  "symbols": [
+    "sh600519"
+  ],
+  "frame_count": 15,
+  "started_at": 1796957130.2430408,
+  "ended_at": 1796957136.4918616,
+  "duration_sec": 6.25,
+  "file_size_bytes": 10456,
+  "note": "茅台盘口录屏回放演练",
+  "source_mode": "SIM"
+}

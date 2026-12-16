@@ -1,0 +1,34 @@
+{
+  "rules": [
+    {
+      "alert_id": "ALR-8F50E4B0",
+      "symbol": "sz002642",
+      "name": "荣联科技",
+      "metric": "PRICE_LTE",
+      "threshold": 11.47,
+      "one_shot": true,
+      "cooldown_sec": 30.0,
+      "status": "ACTIVE",
+      "trigger_count": 0,
+      "last_triggered_at": null,
+      "last_value": null,
+      "created_at": 1796929409.4104292,
+      "note": "荣联科技(sz002642) PRICE_LTE 11.47"
+    },
+    {
+      "alert_id": "ALR-B6FC23CD",
+      "symbol": "sh600519",
+      "name": "贵州茅台",
+      "metric": "PRICE_GTE",
+      "threshold": 1563.56,
+      "one_shot": true,
+      "cooldown_sec": 30.0,
+      "status": "ACTIVE",
+      "trigger_count": 0,
+      "last_triggered_at": null,
+      "last_value": null,
+      "created_at": 1797027014.352433,
+      "note": "贵州茅台(sh600519) 现价 ≥ ¥1563.56"
+    }
+  ]
+}
