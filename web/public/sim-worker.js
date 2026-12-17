@@ -56,7 +56,8 @@ def _web_build_agents(self, m):
     spec = m.spec
     rng = random.Random(self.rng.random())
     P = m.prev_close / 100.0
-    A = spec.adv_shares * P
+    P_cny = P * m.fx_rate
+    A = spec.adv_shares * P_cny
     V_sh = spec.adv_shares
     g = max(1.0, A / 15e8)
     sR, sQ, sI, sH = ev.TURNOVER_SHARE_TARGET[spec.style]
@@ -65,10 +66,11 @@ def _web_build_agents(self, m):
         sH *= 0.25
     lot = lot_of(spec.board)
     m.agents = []
-    n_orig = int(min(40000, max(2000, 5 * sR * A / (g * 0.72 * 82_000.0))))
-    n_r = min(n_orig, 3000)
+    n_orig = int(min(25000, max(2000, 5 * sR * A / (g * 0.72 * 82_000.0))))
+    n_r = min(n_orig, 1200)
     bal_scale = n_orig / max(1, n_r)
-    dist = CH.build(spec.history, spec.float_shares, spec.board) if spec.history else None
+    divs = (spec.holders or {}).get("dividends")
+    dist = CH.build(spec.history, spec.float_shares, spec.board, dividends=divs) if spec.history else None
     m.chips0 = dist
     retail = RetailPopulation("R", m, random.Random(rng.random()), n_r, g, sR * A, dist)
     if bal_scale > 1.01:
@@ -90,16 +92,16 @@ def _web_build_agents(self, m):
         tick_frac = 1.0 / max(1.0, sig_trade_c)
         touch = max(lot, round_lots(spec.board, vpm * (0.10 + 0.35 * min(1.0, tick_frac)) * 2.0 / n_mm))
         m.agents.append(QuantMM(f"Q{k + 1}.{spec.code}", m, random.Random(rng.random()), base_inv,
-                                base_inv * P * 3.0, touch, h0))
+                                base_inv * P_cny * 3.0, touch, h0))
     for k in range(2):
         base_inv = max(lot, round_lots(spec.board, 0.1 * sQ * V_sh))
-        m.agents.append(QuantAlpha(f"Q{8 + k}.{spec.code}", m, random.Random(rng.random()), base_inv, base_inv * P * 1.5,
+        m.agents.append(QuantAlpha(f"Q{8 + k}.{spec.code}", m, random.Random(rng.random()), base_inv, base_inv * P_cny * 1.5,
                                    max(lot, round_lots(spec.board, 0.06 * vpm)), 0.6))
     n_i = {"large": 12, "mid": 6, "small": 3}[spec.style]
     hold = max(lot, round_lots(spec.board, 20 * sI * V_sh / n_i))
     for k in range(n_i):
-        m.agents.append(Institution(f"I{k + 1}.{spec.code}", m, random.Random(rng.random()), hold, hold * P * 1.0))
-    float_cap = spec.float_shares * P
+        m.agents.append(Institution(f"I{k + 1}.{spec.code}", m, random.Random(rng.random()), hold, hold * P_cny * 1.0))
+    float_cap = spec.float_shares * P_cny
     n_h = 3 if spec.hot else 1
     m.hot_today = False
     m.hot_late_entry = False
@@ -152,8 +154,8 @@ def make_frame(sym):
     msg = {
         "type": "frame",
         "status": V.status(_eng),
-        "quote": V.quote(_eng, s, 10),
-        "ticks": V.ticks(_eng, s, 30),
+        "quote": V.book_l2(_eng, s),
+        "ticks": V.ticks(_eng, s, 40),
         "minute_tail": V.minute(_eng, s)["points"][-3:],
         "account": V.account(_eng),
         "list": V.stock_list(_eng),
@@ -240,6 +242,40 @@ def handle_rpc(method, args_json):
             else:
                 raise ValueError("未知操作")
             res = V.status(_eng)
+        elif method == "workbench":
+            sym = _sym(a["symbol"]) if a.get("symbol") else None
+            res = V.workbench(_eng, sym)
+        elif method == "role_select":
+            r = _eng.select_role(str(a.get("role_id", "main_force")), int(a.get("tier", 0)),
+                                 a.get("custom_cash"), bool(a.get("quick_deploy", False)))
+            if not r.get("ok"):
+                return json.dumps({"ok": False, "err": r.get("err", "切换角色失败")}, ensure_ascii=False)
+            res = r
+        elif method == "deriv_action":
+            r = _eng.deriv_action(str(a.get("action", "")), a)
+            if not r.get("ok"):
+                return json.dumps({"ok": False, "err": r.get("err", "操作失败")}, ensure_ascii=False)
+            res = r
+        elif method == "funding_action":
+            r = _eng.funding_action(str(a.get("action", "")), a)
+            if not r.get("ok"):
+                return json.dumps({"ok": False, "err": r.get("err", "操作失败")}, ensure_ascii=False)
+            res = r
+        elif method == "quant_action":
+            r = _eng.quant_action(str(a.get("action", "")), a)
+            if not r.get("ok"):
+                return json.dumps({"ok": False, "err": r.get("err", "操作失败")}, ensure_ascii=False)
+            res = r
+        elif method == "mm_action":
+            r = _eng.mm_action(str(a.get("action", "")), a)
+            if not r.get("ok"):
+                return json.dumps({"ok": False, "err": r.get("err", "操作失败")}, ensure_ascii=False)
+            res = r
+        elif method == "guide_action":
+            r = _eng.guide_action(str(a.get("action", "")), a)
+            if not r.get("ok"):
+                return json.dumps({"ok": False, "err": r.get("err", "操作失败")}, ensure_ascii=False)
+            res = r
         else:
             raise ValueError(f"未知接口: {method}")
         return json.dumps({"ok": True, "data": res}, ensure_ascii=False)

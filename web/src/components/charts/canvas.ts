@@ -1,32 +1,94 @@
 import { useEffect, useRef, useState } from 'react'
 
-/** Light chart palette (white background like the phone app) */
-export const C = {
-  bg: '#ffffff',
-  grid: '#f0f0f0',
-  gridMid: '#dddddd',
-  axis: '#999999',
-  text: '#333333',
-  up: '#e93030',
-  down: '#0a9e52',
-  flat: '#999999',
-  line: '#2f6fe8',
-  fillTop: 'rgba(47,111,232,0.18)',
-  fillBot: 'rgba(47,111,232,0.01)',
-  avg: '#f4a52b',
-  cross: '#7a7a7a',
-  tagBg: '#525252',
-  ma: ['#4f4f4f', '#c23fd6', '#eda41c', '#2f60d6'],
-  up2: '#f15b5b',
-  blue: '#3d7ff0',
+export type ThemeName = 'obsidian' | 'ivory'
+export type ColorPalette = 'cn' | 'us'
+
+interface ChartPalette {
+  bg: string; grid: string; gridMid: string; axis: string; text: string
+  up: string; down: string; flat: string; line: string; fillTop: string; fillBot: string
+  avg: string; cross: string; tagBg: string; ma: string[]; up2: string; blue: string
 }
 
-export const NUM_FONT = '"DIN Alternate","Bahnschrift","Roboto","Helvetica Neue",Arial,sans-serif'
-export const font = (px: number, weight = 400) => `${weight} ${px}px ${NUM_FONT}`
+const DARK_BASE: Omit<ChartPalette, 'up' | 'down' | 'up2'> = {
+  bg: '#111620',
+  grid: '#1c2434',
+  gridMid: '#2a364d',
+  axis: '#6d7c96',
+  text: '#cfd8ea',
+  flat: '#7b8aa3',
+  line: '#4d94ff',
+  fillTop: 'rgba(77,148,255,0.22)',
+  fillBot: 'rgba(77,148,255,0.01)',
+  avg: '#f0b429',
+  cross: '#7f92b0',
+  tagBg: '#27344a',
+  ma: ['#cfd8ea', '#e879f9', '#f0b429', '#38bdf8'],
+  blue: '#4d94ff',
+}
+
+const LIGHT_BASE: Omit<ChartPalette, 'up' | 'down' | 'up2'> = {
+  bg: '#ffffff',
+  grid: '#efede8',
+  gridMid: '#dad6cc',
+  axis: '#7f899a',
+  text: '#1c2230',
+  flat: '#7f899a',
+  line: '#2563eb',
+  fillTop: 'rgba(37,99,235,0.16)',
+  fillBot: 'rgba(37,99,235,0.01)',
+  avg: '#d97706',
+  cross: '#64748b',
+  tagBg: '#334155',
+  ma: ['#334155', '#c026d3', '#d97706', '#2563eb'],
+  blue: '#2563eb',
+}
+
+function computePalette(): ChartPalette {
+  const ds = typeof document !== 'undefined' ? document.documentElement.dataset : {}
+  const isLight = ds.theme === 'ivory'
+  const isUS = ds.palette === 'us'
+  const base = isLight ? LIGHT_BASE : DARK_BASE
+  const red = isLight ? '#d9303e' : '#f24957'
+  const green = isLight ? '#0b9e63' : '#1dc982'
+  const red2 = isLight ? '#eb5763' : '#ff6b78'
+  const green2 = isLight ? '#18b574' : '#34d896'
+  return {
+    ...base,
+    up: isUS ? green : red,
+    down: isUS ? red : green,
+    up2: isUS ? green2 : red2,
+  }
+}
+
+/** Dynamic theme-aware chart palette (mutated in-place on theme switch so existing imports always stay fresh). */
+export const C: ChartPalette = computePalette()
+
+let themeVersion = 0
+const themeListeners = new Set<() => void>()
+
+export function syncChartTheme() {
+  Object.assign(C, computePalette())
+  themeVersion += 1
+  for (const cb of themeListeners) cb()
+}
+
+export function useThemeVersion(): number {
+  const [v, setV] = useState(themeVersion)
+  useEffect(() => {
+    const cb = () => setV(themeVersion)
+    themeListeners.add(cb)
+    return () => { themeListeners.delete(cb) }
+  }, [])
+  return v
+}
+
+export const NUM_FONT = '"JetBrains Mono","DIN Alternate","Bahnschrift","Roboto Mono",ui-monospace,monospace'
+export const font = (px: number, weight = 500) => `${weight} ${px}px ${NUM_FONT}`
 
 export function useCanvas(draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void, deps: unknown[]) {
   const ref = useRef<HTMLCanvasElement>(null)
   const [size, setSize] = useState({ w: 0, h: 0 })
+  const tv = useThemeVersion()
   useEffect(() => {
     const el = ref.current?.parentElement
     if (!el) return
@@ -50,7 +112,7 @@ export function useCanvas(draw: (ctx: CanvasRenderingContext2D, w: number, h: nu
     ctx.fillStyle = C.bg
     ctx.fillRect(0, 0, size.w, size.h)
     draw(ctx, size.w, size.h)
-  }, [size, ...deps])
+  }, [size, tv, ...deps])
   return { ref, size }
 }
 
@@ -80,11 +142,10 @@ export function vline(ctx: CanvasRenderingContext2D, x: number, y1: number, y2: 
   ctx.restore()
 }
 
-/** value tag on an axis (rounded dark box with white text) */
 export function tag(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, align: 'left' | 'right' | 'center', bg = C.tagBg) {
   ctx.save()
-  ctx.font = font(11)
-  const w = ctx.measureText(text).width + 8
+  ctx.font = font(10.5, 600)
+  const w = ctx.measureText(text).width + 10
   const h = 16
   let bx = align === 'left' ? x : align === 'right' ? x - w : x - w / 2
   bx = Math.max(0, bx)
@@ -92,10 +153,10 @@ export function tag(ctx: CanvasRenderingContext2D, text: string, x: number, y: n
   ctx.fillStyle = bg
   roundRect(ctx, bx, by, w, h, 3)
   ctx.fill()
-  ctx.fillStyle = '#fff'
+  ctx.fillStyle = '#f8fafc'
   ctx.textAlign = 'left'
   ctx.textBaseline = 'middle'
-  ctx.fillText(text, bx + 4, by + h / 2 + 0.5)
+  ctx.fillText(text, bx + 5, by + h / 2 + 0.5)
   ctx.restore()
 }
 
@@ -122,14 +183,12 @@ export function sma(vals: number[], n: number): (number | null)[] {
   return out
 }
 
-/** minute index (0..240) → clock text */
 export function minuteClock(i: number): string {
   if (i <= 0) return '09:30'
   const m = i <= 120 ? 9 * 60 + 30 + i : 13 * 60 + (i - 120)
   return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
 }
 
-/** pointer position relative to the element */
 export function relPos(e: { clientX: number; clientY: number; currentTarget: Element }) {
   const r = e.currentTarget.getBoundingClientRect()
   return { x: e.clientX - r.left, y: e.clientY - r.top }

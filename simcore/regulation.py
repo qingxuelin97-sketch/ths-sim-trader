@@ -49,8 +49,11 @@ class AcctMon:
     limit_cancel_qty: int = 0
     # pump / dump: (t, side, qty, price, amount)
     fills: deque = field(default_factory=lambda: deque(maxlen=4000))
-    # sustain limit
-    sustain_since: Optional[float] = None
+    # sustain limit (independent timers for limit-up and limit-down)
+    sustain_up_since: Optional[float] = None
+    sustain_dn_since: Optional[float] = None
+    # wash trade / self-trade attempts
+    self_trade_qty: int = 0
     # auctions
     auction_qty: dict = field(default_factory=lambda: {BUY: 0, SELL: 0})
     close_qty: dict = field(default_factory=lambda: {BUY: 0, SELL: 0})
@@ -72,6 +75,9 @@ class Regulator:
         self.restrict: dict[tuple[str, str], int] = {} # (owner, sym) -> restricted until day (inclusive)
         self.announcements: list[dict[str, Any]] = []
         self.dev_hist: dict[str, list[float]] = {}     # sym -> daily close deviations
+        self.abn_days: dict[str, list[int]] = {}       # sym -> day indices of abnormal-vol announcements
+        self.limit_streak: dict[str, int] = {}         # sym -> consecutive limit-up days
+        self.stock_tier: dict[str, dict[str, Any]] = {}  # sym -> {level 0..5, until_day, reason, margin_banned, daily_buy_cap, threshold_mult, suspend_until}
         self.alerts: deque = deque(maxlen=300)         # intraday 异动 (短线精灵)
         self.enabled = True
         self._last_alert: dict[tuple[str, str], float] = {}
@@ -79,6 +85,31 @@ class Regulator:
         self._hft: set = set()
 
     # ------------------------------------------------------------- helpers
+    def stock_tier_info(self, sym: str) -> dict[str, Any]:
+        info = self.stock_tier.get(sym)
+        if not info or self.eng.day_index > info.get("until_day", -1):
+            return {"level": 0, "cn": "正常监管", "until_day": -1, "reason": "", "margin_banned": False,
+                    "daily_buy_cap": None, "threshold_mult": 1.0, "suspend_until": -1}
+        return info
+
+    def stock_tier_level(self, sym: str) -> int:
+        return int(self.stock_tier_info(sym)["level"])
+
+    def is_stock_suspended(self, sym: str) -> bool:
+        info = self.stock_tier.get(sym)
+        return bool(info and self.eng.day_index <= info.get("suspend_until", -1))
+
+    def hft_stats(self, owner: str = "U") -> tuple[int, int]:
+        """Return (day_orders, rate_1s) aggregated across all markets for owner."""
+        day_tot = 0
+        sec_tot = 0
+        now = self.eng.t
+        for (o, _), a in self.mon.items():
+            if o == owner:
+                day_tot += a.day_count
+                sec_tot += sum(1 for ts in a.sec_counts if ts >= now - 1.0)
+        return day_tot, sec_tot
+
     def _m(self, owner: str, sym: str) -> AcctMon:
         k = (owner, sym)
         x = self.mon.get(k)
@@ -99,8 +130,11 @@ class Regulator:
         n = sum(1 for d in days if d > d0)
         return min(3, n - 1) if n > 0 else -1
 
-    def sensitivity(self, owner: str) -> float:
-        return 0.8 if self.level_of(owner) >= 2 else 1.0
+    def sensitivity(self, owner: str, sym: Optional[str] = None) -> float:
+        s = 0.8 if self.level_of(owner) >= 2 else 1.0
+        if sym is not None:
+            s *= float(self.stock_tier_info(sym).get("threshold_mult", 1.0))
+        return s
 
     def is_restricted(self, owner: str, sym: str) -> Optional[int]:
         until = self.restrict.get((owner, sym))
@@ -121,6 +155,13 @@ class Regulator:
             mon = self._m(owner, m.sym)
             if mon.st_buy_today + qty > ev.ST_DAILY_BUY_CAP:
                 return f"风险警示股票单账户当日累计买入不得超过{ev.ST_DAILY_BUY_CAP // 10000}万股"
+        # Level 5 stock liquidity cap (极端炒作单户限买)
+        tier = self.stock_tier_info(m.sym)
+        cap = tier.get("daily_buy_cap")
+        if cap and side == BUY and cls != "R":
+            mon = self._m(owner, m.sym)
+            if mon.st_buy_today + qty > cap:
+                return f"该股处于重点流动性管制（Lv.{tier['level']}），单账户当日买入不得超过{cap // 10000}万股"
         return None
 
     @staticmethod
@@ -148,7 +189,7 @@ class Regulator:
         t = m.t
         mon.day_count += 1
         mon.sec_counts.append(t)
-        if m.spec.board == "ST" and o.side == BUY:
+        if (m.spec.board == "ST" or self.stock_tier_info(m.sym).get("daily_buy_cap")) and o.side == BUY:
             mon.st_buy_today += o.qty
         if m.phase == "CONTINUOUS":
             mon.orders_win.append((t, o.qty))
@@ -164,7 +205,7 @@ class Regulator:
         if o.rem < 0.03 * ev.HUGE_QTY and notional < 0.03 * ev.HUGE_AMT:
             return                      # far too small to make the account's resting size "巨大"
         mon = self._m(o.owner, m.sym)
-        s = self.sensitivity(o.owner)
+        s = self.sensitivity(o.owner, m.sym)
         side = o.side
         if o.price in (m.up, m.dn):
             own = m.book.owner_qty_at(side, o.price, o.owner)
@@ -189,6 +230,8 @@ class Regulator:
         t = m.t
         mon.day_count += 1
         mon.sec_counts.append(t)
+        if (m.spec.board == "ST" or self.stock_tier_info(m.sym).get("daily_buy_cap")) and o.side == BUY and o.rem > 0:
+            mon.st_buy_today = max(0, mon.st_buy_today - o.rem)
         if t - o.ts < 1.0:
             mon.instant_cancels += 1
         if m.phase == "CONTINUOUS":
@@ -202,6 +245,19 @@ class Regulator:
                                f"{mon.limit_cancel_qty / mon.limit_order_qty:.0%}", "SSE-STAR-MON 第二十四条")
             self._check_spoof(m, mon)
         self._check_rate(m, mon)
+
+    def on_stp(self, m: "StockMarket", o: Order) -> None:
+        """Self-trade prevention hook: monitor repeated wash-trade attempts."""
+        if not self.enabled or not self.monitored(o.owner):
+            return
+        mon = self._m(o.owner, m.sym)
+        mon.self_trade_qty += o.rem
+        s = self.sensitivity(o.owner)
+        if mon.self_trade_qty >= ev.LARGE_QTY * 0.2 * s and m.volume > 0:
+            if mon.self_trade_qty / max(1, m.volume) >= ev.WASH_DAY_SHARE * s:
+                self._case(m, o.owner, "自买自卖/对倒嫌疑",
+                           f"当日同账户触发防自成交{mon.self_trade_qty // 100}手（占市场成交"
+                           f"{mon.self_trade_qty / max(1, m.volume):.0%}）", "SSE-STAR-MON 第三十三条")
 
     def on_fill(self, m: "StockMarket", f: Fill) -> None:
         if not self.enabled:
@@ -224,29 +280,33 @@ class Regulator:
     def on_step(self, m: "StockMarket") -> None:
         if not self.enabled or m.phase != "CONTINUOUS":
             return
-        # 维持涨跌停：处于涨跌停、单账户剩余申报巨大且占比较高，持续 10 分钟
-        for lim, side in ((m.up, BUY), (m.dn, SELL)):
+        # 维持涨跌停：分别独立维护涨停与跌停计时，避免互相清空
+        for lim, side, attr in ((m.up, BUY, "sustain_up_since"), (m.dn, SELL, "sustain_dn_since")):
             at_limit = (side == BUY and m.sealed_up()) or (side == SELL and m.sealed_dn())
             tot = m.book.qty_at(side, lim) if at_limit else 0
             if tot <= 0:
                 for mon in self._by_sym.get(m.sym, ()):
-                    mon.sustain_since = None
+                    setattr(mon, attr, None)
                 continue
             owners = {o.owner for o in m.book.levels[side].get(lim, ()) if self.monitored(o.owner)}
+            for mon in self._by_sym.get(m.sym, ()):
+                if mon.owner not in owners:
+                    setattr(mon, attr, None)
             for owner in owners:
                 mon = self._m(owner, m.sym)
                 own = m.book.owner_qty_at(side, lim, owner)
                 s = self.sensitivity(owner)
                 if self._huge(own, own * lim / 100.0, s) and own / tot >= ev.HIGH_SHARE * s:
-                    if mon.sustain_since is None:
-                        mon.sustain_since = m.t
-                    elif m.t - mon.sustain_since >= ev.SUSTAIN_LIMIT_SEC:
+                    since = getattr(mon, attr)
+                    if since is None:
+                        setattr(mon, attr, m.t)
+                    elif m.t - since >= ev.SUSTAIN_LIMIT_SEC:
                         self._case(m, owner, "维持涨跌幅限制价格",
                                    f"涨跌停价剩余申报{own // 100}手（占{own / tot:.0%}）持续超过10分钟",
                                    "SSE-STAR-MON 第三十条")
-                        mon.sustain_since = m.t
+                        setattr(mon, attr, m.t)
                 else:
-                    mon.sustain_since = None
+                    setattr(mon, attr, None)
         self._intraday_alerts(m)
 
     # --------------------------------------------------------------- checks
@@ -398,32 +458,121 @@ class Regulator:
                 a.on_measure(level, kind)
 
     # ------------------------------------------------------------ stock level
+    def deviation_radar(self, m: "StockMarket") -> dict[str, Any]:
+        """控异动雷达：公开计算该股距离 3 日异常波动 / 10 日严重异常波动红线的剩余偏离余量。"""
+        board = m.spec.board
+        if board == "US":
+            return {"board": "US", "tier": self.stock_tier_info(m.sym), "c3": 0.0, "thr3": None,
+                    "headroom_3d": None, "c10": 0.0, "headroom_10d": None, "streak": 0}
+        h = self.dev_hist.get(m.sym, [])
+        thr3 = ev.ABNORMAL_3D.get(board, 0.20)
+        c2 = sum(h[-2:]) if len(h) >= 2 else sum(h)
+        c9 = sum(h[-9:]) if len(h) >= 9 else sum(h)
+        today_ret = m.last_or_prev() / m.prev_close - 1.0
+        est_c3 = c2 + today_ret
+        est_c10 = c9 + today_ret
+        return {
+            "board": board,
+            "tier": self.stock_tier_info(m.sym),
+            "c3": round(est_c3 * 100, 2),
+            "thr3": round(thr3 * 100, 1),
+            "headroom_3d": round((thr3 - abs(est_c3)) * 100, 2),
+            "c10": round(est_c10 * 100, 2),
+            "headroom_10d": round((ev.SEVERE_10D_UP - est_c10) * 100, 2),
+            "streak": self.limit_streak.get(m.sym, 0),
+        }
+
     def end_of_day(self, m: "StockMarket", bench_ret: float) -> Optional[dict]:
-        """Close-price deviation monitoring; returns an announcement if triggered."""
+        """Five-level dynamic stock surveillance & liquidity control at the close."""
+        board = m.spec.board
+        if board == "US":
+            return None
         ret = m.last_or_prev() / m.prev_close - 1.0
         dev = ret - bench_ret
         h = self.dev_hist.setdefault(m.sym, [])
         h.append(dev)
         if len(h) > 40:
             del h[0]
+        # Track consecutive limit-up days
+        lim_pct = R.LIMIT_PCT.get(board, 0.10)
+        if ret >= lim_pct - 0.004:
+            self.limit_streak[m.sym] = self.limit_streak.get(m.sym, 0) + 1
+        else:
+            self.limit_streak[m.sym] = 0
+        streak = self.limit_streak[m.sym]
         ann = None
-        board = m.spec.board
-        thr3 = ev.ABNORMAL_3D[board]
+        thr3 = ev.ABNORMAL_3D.get(board, 0.20)
         c3 = sum(h[-3:])
+        c5 = sum(h[-5:])
+        c7 = sum(h[-7:])
         c10 = sum(h[-10:])
         c30 = sum(h[-30:])
+        day = self.eng.day_index
+        abn_list = [d for d in self.abn_days.get(m.sym, []) if day - d <= 15]
+        cur_tier = self.stock_tier_level(m.sym)
+
         severe = (c10 >= ev.SEVERE_10D_UP or c10 <= ev.SEVERE_10D_DN or
-                  c30 >= ev.SEVERE_30D_UP or c30 <= ev.SEVERE_30D_DN)
+                  c30 >= ev.SEVERE_30D_UP or c30 <= ev.SEVERE_30D_DN or streak >= 6)
         if severe:
-            ann = {"kind": "严重异常波动", "detail": f"10日累计偏离{c10:+.1%}，30日累计偏离{c30:+.1%}；"
-                                                  f"公司停牌核查1个交易日", "suspend": True}
+            # Level 4 (强制停牌核查 1-3 日) or Level 5 (复牌后依然极端暴涨 -> 单户限买流动性管制)
+            if cur_tier >= 4:
+                self.stock_tier[m.sym] = {
+                    "level": 5, "cn": "Lv.5 流动性管制(限买)", "until_day": day + 10,
+                    "reason": "停牌核查复牌后仍持续异常暴涨",
+                    "margin_banned": True, "daily_buy_cap": 300_000, "threshold_mult": 0.60, "suspend_until": -1,
+                }
+                ann = {"kind": "重点流动性管制", "level": 5,
+                       "detail": f"该股复牌后仍极端异动，实施单账户单日限买30万股、暂停新增融资买入，监控阈值收紧至60%",
+                       "suspend": False}
+            else:
+                susp_days = 2 if streak >= 7 or c10 >= 1.2 else 1
+                self.stock_tier[m.sym] = {
+                    "level": 4, "cn": f"Lv.4 停牌核查({susp_days}日)", "until_day": day + 12,
+                    "reason": f"10日累计偏离{c10:+.1%}/连板{streak}日",
+                    "margin_banned": True, "daily_buy_cap": None, "threshold_mult": 0.65,
+                    "suspend_until": day + susp_days,
+                }
+                ann = {"kind": "严重异常波动", "level": 4,
+                       "detail": f"10日累计偏离{c10:+.1%}，30日累计偏离{c30:+.1%}；公司停牌核查{susp_days}个交易日，停牌期间配资利息照计",
+                       "suspend": True, "suspend_days": susp_days}
             h.clear()
+        elif (c7 >= thr3 * 2.4 or streak >= 4) and cur_tier < 3:
+            # Level 3: 监管问询函 + 风险澄清公告（直接打击投机共识）
+            self.stock_tier[m.sym] = {
+                "level": 3, "cn": "Lv.3 问询函/风险澄清", "until_day": day + 10,
+                "reason": f"连续强势异动（连板{streak}日/7日偏离{c7:+.1%}）",
+                "margin_banned": True, "daily_buy_cap": None, "threshold_mult": 0.65, "suspend_until": -1,
+            }
+            ann = {"kind": "监管问询及风险澄清", "level": 3,
+                   "detail": f"交易所下发关注函，公司澄清不存在应披露未披露重大事项、短期估值显著偏离行业（暂停新增融资买入，监控收紧至65%）",
+                   "suspend": False, "belief_shock": -1.5}
         elif abs(c3) >= thr3:
-            ann = {"kind": "异常波动", "detail": f"连续3个交易日收盘价涨跌幅偏离值累计{c3:+.1%}"
-                                              f"（阈值±{thr3:.0%}），公告前五营业部买卖金额", "suspend": False}
+            abn_list.append(day)
+            self.abn_days[m.sym] = abn_list
+            if len(abn_list) >= 2 or abs(c5) >= thr3 * 1.75:
+                # Level 2: 列入重点监控证券（小黑屋 10 日 + 禁融资 + 监控阈值 70%）
+                self.stock_tier[m.sym] = {
+                    "level": 2, "cn": "Lv.2 重点监控证券(小黑屋)", "until_day": day + 10,
+                    "reason": f"短期内第{len(abn_list)}次触发异常波动（3日偏离{c3:+.1%}）",
+                    "margin_banned": True, "daily_buy_cap": None, "threshold_mult": 0.70, "suspend_until": -1,
+                }
+                ann = {"kind": "列入重点监控证券", "level": 2,
+                       "detail": f"短期内反复异常波动（3日偏离{c3:+.1%}），列入重点监控证券10个交易日：全市场异常监控收紧至70%、暂停新增融资买入",
+                       "suspend": False}
+            else:
+                # Level 1: 异常波动公告 + 公开龙虎榜
+                if cur_tier < 1:
+                    self.stock_tier[m.sym] = {
+                        "level": 1, "cn": "Lv.1 异常波动公告", "until_day": day + 5,
+                        "reason": f"3日累计偏离{c3:+.1%}",
+                        "margin_banned": False, "daily_buy_cap": None, "threshold_mult": 0.90, "suspend_until": -1,
+                    }
+                ann = {"kind": "异常波动", "level": 1,
+                       "detail": f"连续3个交易日收盘价涨跌幅偏离值累计{c3:+.1%}（阈值±{thr3:.0%}），公告前五营业部买卖金额",
+                       "suspend": False}
             del h[-3:]
         if ann:
-            ann.update({"day": self.eng.day_index, "date": m.date, "symbol": m.sym, "name": m.spec.name})
+            ann.update({"day": day, "date": m.date, "symbol": m.sym, "name": m.spec.name})
             self.announcements.append(ann)
         return ann
 
@@ -433,7 +582,9 @@ class Regulator:
             mon.limit_episodes = 0
             mon.limit_order_qty = 0
             mon.limit_cancel_qty = 0
-            mon.sustain_since = None
+            mon.sustain_up_since = None
+            mon.sustain_dn_since = None
+            mon.self_trade_qty = 0
             mon.auction_qty = {BUY: 0, SELL: 0}
             mon.close_qty = {BUY: 0, SELL: 0}
             mon.day_count = 0

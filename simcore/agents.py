@@ -51,10 +51,14 @@ def poisson(rng: random.Random, lam: float) -> int:
 
 
 def lot_of(board: str) -> int:
+    if board == "US":
+        return 1
     return 200 if board == "STAR" else 100
 
 
 def round_lots(board: str, shares: float) -> int:
+    if board == "US":
+        return max(0, int(shares))
     lot = lot_of(board)
     if board in ("STAR", "BSE"):
         q = int(shares)
@@ -113,6 +117,9 @@ class Agent:
     # -- notifications ------------------------------------------------------------
     def on_accept(self, o: Order) -> None:
         self.live[o.oid] = o
+
+    def on_cage_release(self, o: Order) -> None:
+        pass
 
     def on_done(self, o: Order, reason: str) -> None:
         self.live.pop(o.oid, None)
@@ -352,7 +359,9 @@ class QuantAlpha(Agent):
         if m.phase != "CONTINUOUS" or self.restricted:
             return
         rng = self.rng
-        if rng.random() > min(1.0, self.rate * dt):
+        _, reg_p = m.session_regime()
+        eff_rate = self.rate * (0.6 + 0.4 * reg_p["watch"])
+        if rng.random() > min(1.0, eff_rate * dt):
             return
         bid, ask = m.book.best_bid(), m.book.best_ask()
         if bid is None or ask is None:
@@ -361,9 +370,13 @@ class QuantAlpha(Agent):
         inv = h.old + h.new
         dev = (inv - self.base_inv) / max(1, self.base_inv)
         late = m.t > R.T_1457 - 900
-        i1 = m.imbalance(1)
-        i5 = m.imbalance(5)
-        sig = 0.7 * i1 + 0.3 * i5
+        # Anti-spoofing: use credibility-weighted book imbalance blended with real aggressive trade flow
+        i1 = m.imbalance(1, credible=True)
+        i5 = m.imbalance(5, credible=True)
+        tfi = m.trade_flow_imbalance(60.0)
+        sig = 0.50 * i1 + 0.20 * i5 + 0.30 * tfi
+        sp_buy = m.spoof_pressure(BUY)
+        sp_sell = m.spoof_pressure(SELL)
         trig = ev.QUANT_IMBALANCE_TRIGGER
         cen = m.centre_c()
         mid = (bid + ask) / 2.0
@@ -371,14 +384,19 @@ class QuantAlpha(Agent):
         disl = (mid - cen) / cen / max(1e-6, sig5)
         side = 0
         passive = False
-        if sig > trig and rng.random() < (sig - trig) / (1 - trig) * 1.5:
-            side = BUY                      # queue imbalance → next tick likely up [GB-2016]
-        elif sig < -trig and rng.random() < (-sig - trig) / (1 - trig) * 1.5:
+        # Anti-spoofing fade: lone unconfirmed giant bid wall -> ignore buy chase or lightly fade into it
+        if sp_buy > 0.65 and tfi <= 0.15:
+            if rng.random() < 0.18 * sp_buy:
+                side = SELL
+        elif sp_sell > 0.65 and tfi >= -0.15:
+            if rng.random() < 0.18 * sp_sell:
+                side = BUY
+        elif sig > trig and tfi >= -0.05 and rng.random() < (sig - trig) / (1 - trig) * 1.35:
+            side = BUY                      # credible queue imbalance + trade confirmation [GB-2016]
+        elif sig < -trig and tfi <= 0.05 and rng.random() < (-sig - trig) / (1 - trig) * 1.35:
             side = SELL
         elif abs(disl) > 0.8 and rng.random() < min(0.9, 0.3 * abs(disl)):
-            # mean reversion toward the latent centre: revealed as limit orders inside the
-            # spread when there is room; with a one-tick spread (large-tick stocks) the only
-            # way to trade toward value is a small marketable clip
+            # mean reversion toward the latent centre
             side = SELL if disl > 0 else BUY
             passive = ask - bid > 1
         if late:
@@ -588,6 +606,7 @@ class HotMoney(Agent):
         self.seal_since: Optional[float] = None
         self.exit_plan = False
         self.burst_budget = 0.0
+        self._auc_exit_done = False
 
     def on_day_start(self, m: "StockMarket") -> None:
         self.state = "IDLE"
@@ -595,6 +614,11 @@ class HotMoney(Agent):
         self.seal_since = None
         self.exit_plan = self.acct.h(m.sym).old > 0
         self.burst_budget = 0.0
+        self._auc_exit_done = False
+
+    def on_fill(self, o: Order, qty: int, price: int, m: "StockMarket") -> None:
+        if o.tag == "ignite" and o.side == BUY:
+            self.burst_budget = max(0.0, self.burst_budget - qty * price / 100.0)
 
     def _active(self, m: "StockMarket") -> bool:
         """在场才操作：当日进场（engine._plan_day），或盘中突发异动时临时杀入。"""
@@ -608,8 +632,9 @@ class HotMoney(Agent):
         rng = self.rng
         h = self.acct.h(m.sym)
         if m.phase in ("OPEN_AUCTION", "OPEN_AUCTION_NC"):
-            # 隔日：若昨日买入，竞价阶段先挂出部分
-            if self.exit_plan and h.sellable > 0 and m.t > R.T_0920 and rng.random() < 0.05 * dt:
+            # 隔日：若昨日买入，竞价阶段先挂出部分（仅挂一次，避免反复挂单）
+            if self.exit_plan and not self._auc_exit_done and h.sellable > 0 and m.t > R.T_0920 and rng.random() < 0.05 * dt:
+                self._auc_exit_done = True
                 px = clip_price(m, SELL, m.auction_anchor_c() * (1 - 0.004))
                 self.limit(m, SELL, px, round_lots(m.spec.board, h.sellable * 0.3) or h.sellable, "exit")
             return
@@ -628,6 +653,11 @@ class HotMoney(Agent):
                     self.limit(m, SELL, clip_price(m, SELL, px), q, "exit")
         if not self._active(m):
             return
+        _, reg_p = m.session_regime()
+        hot_session_mult = reg_p["hot"]
+        # 5-level stock surveillance (小黑屋/重点监控) chills relay hot money
+        tier = m.eng.regulator.stock_tier_level(m.sym)
+        tier_mult = 1.0 if tier <= 1 else (0.35 if tier == 2 else 0.15)
         prox = m.limit_proximity()
         r3 = m.ret_over(180.0)
         free = self.acct.free_cash
@@ -635,14 +665,14 @@ class HotMoney(Agent):
         sig3 = m.sigma * math.sqrt(180.0 / 14400.0)
         r30 = m.ret_over(1800.0)
         if self.state == "IDLE":
-            rate = 0.0015 * dt * max(1.0, m.attention) * self.caution
-            # ignition (拉升)：注意力高、局部动量向上、尚未接近涨停
+            rate = 0.0015 * dt * max(1.0, m.attention) * self.caution * hot_session_mult * tier_mult
+            # ignition (拉升)：集中在早盘/尾盘窗口，午盘冷清期极少强行点火
             if -0.3 < prox < 0.8 and r3 > 0.3 * sig3 and rng.random() < rate:
                 self.state = "IGNITE"
                 self.state_until = m.t + rng.uniform(60, 180)
                 self.burst_budget = min(free * 0.2, m.amount_over(180.0) * rng.uniform(0.2, 0.5) + 1e6)
             # 打板：逼近涨停、动量强
-            elif prox > 0.86 and r3 > 0 and rng.random() < 0.03 * dt * self.caution:
+            elif prox > 0.86 and r3 > 0 and rng.random() < 0.03 * dt * self.caution * hot_session_mult * tier_mult:
                 self.state = "CHASE"
             # 低吸：热门股盘中急跌
             elif r30 < -2.0 * m.sigma * math.sqrt(1800.0 / 14400.0) and rng.random() < rate:
@@ -664,7 +694,6 @@ class HotMoney(Agent):
                 if q > 0:
                     px = clip_price(m, BUY, ask + rng.randrange(0, 4))
                     self.limit(m, BUY, px, q, "ignite")
-                    self.burst_budget -= q * price
                     self.cancel_tag(m, "ignite")
         elif self.state == "CHASE":
             q = round_lots(m.spec.board, free * rng.uniform(0.3, 0.6) / (m.up / 100.0))
@@ -705,6 +734,9 @@ class UserAgent(Agent):
     def on_accept(self, o: Order) -> None:
         self.live[o.oid] = o
         self.on_event("accept", o, 0, 0)
+
+    def on_cage_release(self, o: Order) -> None:
+        self.on_event("cage_released", o, 0, 0)
 
     def on_done(self, o: Order, reason: str) -> None:
         self.live.pop(o.oid, None)

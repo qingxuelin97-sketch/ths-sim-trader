@@ -264,7 +264,7 @@ class LimitOrderBook:
         assert best is not None
         return best
 
-    def auction_uncross(self, price: int, ts: float) -> list[Fill]:
+    def auction_uncross(self, price: int, ts: float, stp_cancels: Optional[list] = None) -> list[Fill]:
         fills: list[Fill] = []
         while True:
             b = self.best(BUY)
@@ -274,6 +274,26 @@ class LimitOrderBook:
             bl = self.levels[BUY][b]
             al = self.levels[SELL][a]
             bo, ao = bl[0], al[0]
+            if bo.owner == ao.owner:
+                # Self-trade prevention in call auction: cancel the newer order
+                cancel_buy = bo.ts >= ao.ts
+                if cancel_buy:
+                    bl.popleft()
+                    self.totals[BUY][b] -= bo.rem
+                    self.orders.pop(bo.oid, None)
+                    if not bl:
+                        self._drop_level(BUY, b)
+                    if stp_cancels is not None:
+                        stp_cancels.append(bo)
+                else:
+                    al.popleft()
+                    self.totals[SELL][a] -= ao.rem
+                    self.orders.pop(ao.oid, None)
+                    if not al:
+                        self._drop_level(SELL, a)
+                    if stp_cancels is not None:
+                        stp_cancels.append(ao)
+                continue
             q = min(bo.rem, ao.rem)
             bo.rem -= q
             ao.rem -= q

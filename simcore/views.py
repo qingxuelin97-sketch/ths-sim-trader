@@ -18,13 +18,18 @@ def _p(c: Optional[int]) -> Optional[float]:
 
 def status(eng: SimEngine) -> dict[str, Any]:
     ph = R.phase(eng.t)
+    reg_key, reg_p = R.session_regime(eng.t)
     return {
         "date": eng.date, "day_index": eng.day_index, "time": R.clock_str(eng.t), "t": eng.t,
-        "phase": ph, "phase_cn": R.PHASE_CN.get(ph, ph), "speed": eng.speed, "paused": eng.paused,
+        "phase": ph, "phase_cn": R.PHASE_CN.get(ph, ph),
+        "session_regime": reg_key, "session_regime_cn": reg_p["cn"], "watch_rate": reg_p["watch"],
+        "speed": eng.speed, "paused": eng.paused,
         "auto_next_day": eng.auto_next_day,
+        "usd_cny": R.USD_CNY_FX,
         "indices": [{"symbol": i["symbol"], "name": i["name"], "last": round(i["last"], 2),
                      "prev_close": round(i["prev_close"], 2), "change": round(i["last"] - i["prev_close"], 2),
-                     "pct": round((i["last"] / i["prev_close"] - 1) * 100, 2)} for i in eng.index_state],
+                     "pct": round((i["last"] / i["prev_close"] - 1) * 100, 2),
+                     "market": "US" if R.is_us_symbol(i["symbol"]) else "CN"} for i in eng.index_state],
     }
 
 
@@ -52,25 +57,30 @@ def quote(eng: SimEngine, sym: str, levels: int = 5) -> dict[str, Any]:
     for rec in itertools.islice(reversed(m.tape), 1):
         last_q = rec[2]
     fs = m.spec.float_shares
+    div = 1 if m.is_us else 100
+    radar = eng.regulator.deviation_radar(m)
     return {
         "symbol": sym, "code": m.spec.code, "name": m.spec.name, "board": m.spec.board,
         "board_cn": R.BOARD_CN[m.spec.board], "exchange": m.spec.exchange, "sector": m.spec.sector,
+        "currency": m.spec.currency, "fx_rate": m.fx_rate, "t0": m.is_us,
         "price": _p(price), "prev_close": _p(pc), "open": _p(m.open), "high": _p(m.high), "low": _p(m.low),
         "change": round((price - pc) / 100.0, 2), "pct": round((price / pc - 1) * 100, 2),
         "up_limit": _p(m.up), "dn_limit": _p(m.dn),
-        "volume": m.volume // 100, "amount": round(m.amount, 2), "avg_price": round(m.vwap(), 3),
+        "volume": m.volume // div, "amount": round(m.amount, 2), "avg_price": round(m.vwap(), 3),
         "turnover": round(m.volume / fs * 100, 3) if fs else 0.0, "vol_ratio": _vol_ratio(m),
         "amplitude": round(((m.high or pc) - (m.low or pc)) / pc * 100, 2),
-        "outer": m.outer // 100, "inner": m.inner // 100, "last_qty": last_q // 100,
-        "weibi": round((sb - sa) / (sb + sa) * 100, 2) if sb + sa else 0.0, "weicha": (sb - sa) // 100,
-        "bids": [{"price": _p(p), "vol": q // 100, "n": n} for p, q, n in bids],
-        "asks": [{"price": _p(p), "vol": q // 100, "n": n} for p, q, n in asks],
+        "outer": m.outer // div, "inner": m.inner // div, "last_qty": last_q // div,
+        "weibi": round((sb - sa) / (sb + sa) * 100, 2) if sb + sa else 0.0, "weicha": (sb - sa) // div,
+        "bids": [{"price": _p(p), "vol": max(1, q // div) if q else 0, "n": n} for p, q, n in bids],
+        "asks": [{"price": _p(p), "vol": max(1, q // div) if q else 0, "n": n} for p, q, n in asks],
         "float_cap": round(fs * last / 100.0, 0), "float_shares": fs,
         "phase": m.phase, "phase_cn": R.PHASE_CN.get(m.phase, m.phase), "time": R.clock_str(m.t),
         "suspended": m.suspended, "sealed_up": m.sealed_up(), "sealed_dn": m.sealed_dn(),
-        "auction": {"price": _p(ind_p), "vol": ind_v // 100, "imbalance": ind_imb // 100} if auction else None,
-        "opened_board": m.opened_board, "lot": 200 if m.spec.board == "STAR" else 100,
+        "auction": {"price": _p(ind_p), "vol": ind_v // div, "imbalance": ind_imb // div} if auction else None,
+        "opened_board": m.opened_board, "lot": 1 if m.is_us else (200 if m.spec.board == "STAR" else 100),
         "order_types": R.allowed_order_types(m.spec.exchange),
+        "surveillance": radar["tier"],
+        "radar": radar,
     }
 
 
@@ -79,8 +89,10 @@ def stock_list(eng: SimEngine) -> list[dict[str, Any]]:
     for sym, m in eng.markets.items():
         q = quote(eng, sym, 1)
         out.append({k: q[k] for k in ("symbol", "code", "name", "price", "change", "pct", "volume", "amount",
-                                       "turnover", "vol_ratio", "high", "low", "open", "prev_close", "board_cn",
+                                       "turnover", "vol_ratio", "high", "low", "open", "prev_close", "board", "board_cn",
+                                       "exchange", "currency", "fx_rate", "t0",
                                        "sector", "amplitude", "suspended", "sealed_up", "sealed_dn")})
+        out[-1]["surv_level"] = q["surveillance"]["level"]
         b, a = m.book.best_bid(), m.book.best_ask()
         out[-1]["bid1"] = _p(b)
         out[-1]["ask1"] = _p(a)
@@ -93,13 +105,14 @@ def book_l2(eng: SimEngine, sym: str) -> dict[str, Any]:
     """十档 + 买一/卖一委托队列 (Level-2 style)."""
     m = eng.markets[sym]
     q = quote(eng, sym, 10)
+    div = 1 if m.is_us else 100
     queues = {}
     for side, key in ((BUY, "bid_queue"), (SELL, "ask_queue")):
         p = m.book.best(side)
         lst = []
         if p is not None:
             for o in itertools.islice(m.book.levels[side][p], 50):
-                lst.append({"vol": max(1, o.rem // 100), "mine": o.owner == "U"})
+                lst.append({"vol": max(1, o.rem // div), "mine": o.owner == "U"})
         queues[key] = lst
     q.update(queues)
     return q
@@ -107,10 +120,11 @@ def book_l2(eng: SimEngine, sym: str) -> dict[str, Any]:
 
 def ticks(eng: SimEngine, sym: str, n: int = 80) -> list[dict[str, Any]]:
     m = eng.markets[sym]
+    div = 1 if m.is_us else 100
     out = []
     for rec in itertools.islice(reversed(m.tape), n):
         t, p, qty, side, _cls = rec
-        out.append({"time": R.clock_str(t), "price": _p(p), "vol": max(1, qty // 100),
+        out.append({"time": R.clock_str(t), "price": _p(p), "vol": max(1, qty // div),
                     "dir": "B" if side == BUY else ("S" if side == SELL else ""),
                     "amt": round(p / 100.0 * qty, 0)})
     return out
@@ -118,6 +132,7 @@ def ticks(eng: SimEngine, sym: str, n: int = 80) -> list[dict[str, Any]]:
 
 def minute(eng: SimEngine, sym: str) -> dict[str, Any]:
     m = eng.markets[sym]
+    div = 1 if m.is_us else 100
     pts = []
     cum_v = 0
     cum_a = 0.0
@@ -135,7 +150,7 @@ def minute(eng: SimEngine, sym: str) -> dict[str, Any]:
             continue
         pts.append({"i": i, "price": round(last / 100.0, 2),
                     "avg": round(cum_a / cum_v, 3) if cum_v else round(last / 100.0, 2),
-                    "vol": (b["v"] // 100) if b else 0, "amt": round(b["a"], 0) if b else 0.0})
+                    "vol": (b["v"] // div) if b else 0, "amt": round(b["a"], 0) if b else 0.0})
     return {"symbol": sym, "prev_close": _p(m.prev_close), "up_limit": _p(m.up), "dn_limit": _p(m.dn),
             "points": pts}
 
@@ -197,7 +212,7 @@ def profile(eng: SimEngine, sym: str) -> dict[str, Any]:
     """简况：公司与股东信息（公开信息口径）."""
     m = eng.markets[sym]
     sp = m.spec
-    hp = getattr(eng, "holder_profiles", {}).get(sym) or {}
+    hp = sp.holders or getattr(eng, "holder_profiles", {}).get(sym) or {}
     plans = [a for a in m.announcements if a.get("kind") in ("减持计划", "减持进展", "减持完成", "解禁")]
     return {
         "symbol": sym, "code": sp.code, "name": sp.name, "sector": sp.sector, "board_cn": R.BOARD_CN[sp.board],
@@ -245,7 +260,7 @@ def _agg_bars(bars: list[dict[str, Any]], period: str) -> list[dict[str, Any]]:
 
 def account(eng: SimEngine) -> dict[str, Any]:
     u = eng.user
-    prices = {s: m.last_or_prev() / 100.0 for s, m in eng.markets.items()}
+    prices_cny = {s: m.last_or_prev() / 100.0 * m.fx_rate for s, m in eng.markets.items()}
     pos = []
     mv = 0.0
     for s, h in u.holdings.items():
@@ -254,15 +269,19 @@ def account(eng: SimEngine) -> dict[str, Any]:
         m = eng.markets.get(s)
         if m is None:
             continue
-        p = prices[s]
-        val = h.total * p
+        p_native = m.last_or_prev() / 100.0
+        p_cny = prices_cny[s]
+        val = h.total * p_cny
         mv += val
-        cost = h.avg_cost()
-        pos.append({"symbol": s, "name": m.spec.name, "total": h.total, "sellable": h.sellable,
-                    "locked": h.new, "frozen": h.frozen, "cost": round(cost, 3), "price": p,
+        cost_cny = h.avg_cost()
+        cost_native = cost_cny / m.fx_rate if m.fx_rate else cost_cny
+        pos.append({"symbol": s, "name": m.spec.name, "board": m.spec.board, "currency": m.spec.currency,
+                    "fx_rate": m.fx_rate, "t0": m.is_us,
+                    "total": h.total, "sellable": h.sellable,
+                    "locked": h.new, "frozen": h.frozen, "cost": round(cost_native, 3), "price": p_native,
                     "value": round(val, 2), "pnl": round(val - h.cost, 2),
-                    "pnl_pct": round((p / cost - 1) * 100, 2) if cost else 0.0,
-                    "today_pnl": round(h.total * (p - m.prev_close / 100.0), 2)})
+                    "pnl_pct": round((p_cny / cost_cny - 1) * 100, 2) if cost_cny else 0.0,
+                    "today_pnl": round(h.total * (p_native - m.prev_close / 100.0) * m.fx_rate, 2)})
     equity = u.cash + mv
     return {"cash": round(u.cash, 2), "available": round(u.free_cash, 2), "frozen": round(u.frozen_cash, 2),
             "market_value": round(mv, 2), "equity": round(equity, 2), "initial": eng.user_initial,
@@ -275,7 +294,8 @@ def orders(eng: SimEngine, today_only: bool = True) -> list[dict[str, Any]]:
     for o in out:
         m = eng.markets.get(o["symbol"])
         if m is not None and o["status"] in ("已报", "部成") and o["oid"] in m.book.orders:
-            o["queue_ahead"] = m.book.queue_ahead(o["oid"]) // 100
+            div = 1 if m.is_us else 100
+            o["queue_ahead"] = m.book.queue_ahead(o["oid"]) // div
         else:
             o["queue_ahead"] = None
     return sorted(out, key=lambda x: x["oid"], reverse=True)
@@ -305,7 +325,7 @@ def rule_summary() -> list[dict[str, str]]:
         {"name": "程序化交易", "rule": "单账户每秒申报+撤单≥300笔或全日≥20000笔认定为高频交易"},
         {"name": "风险警示股票", "rule": "单账户当日累计买入不超过50万股"},
         {"name": "监管措施", "rule": "20个交易日内逐级：口头警示→书面警示→重点监控→限制账户交易(该股票3个交易日)"},
-        {"name": "个股异常波动", "rule": "3日收盘价偏离值累计±20%(主板/ST)/±30%(双创)公告；严重异常波动停牌核查"},
+        {"name": "个股五级动态监管", "rule": "Lv.1 异动公告 → Lv.2 重点监控小黑屋(暂停融资/降阈值) → Lv.3 问询澄清 → Lv.4 强制停牌1~3日 → Lv.5 单户限买30万股"},
     ]
 
 
@@ -321,3 +341,8 @@ def news(eng: SimEngine, sym: Optional[str] = None) -> list[dict[str, Any]]:
             out.append({"symbol": s, "name": m.spec.name, "time": "盘前", "title": f"{a['kind']}公告：{a['detail']}",
                         "impact": "公告", "date": a.get("date", "")})
     return list(reversed(out))[:80]
+
+
+def workbench(eng: SimEngine, active_symbol: Optional[str] = None) -> dict[str, Any]:
+    return eng.role_mgr.workbench_snapshot(active_symbol)
+

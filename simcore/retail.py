@@ -33,24 +33,27 @@ if TYPE_CHECKING:
     from .chips import ChipDist
     from .market import StockMarket
 
-T_SHORT, T_MOM, T_DIP, T_T, T_HOLD = range(5)
-TYPE_CN = ("超短", "追涨", "低吸", "做T", "长持")
+T_SHORT, T_MOM, T_DIP, T_T, T_HOLD, T_SCALP, T_SEAL_RUN, T_REBOUND, T_AMBUSH = range(9)
+TYPE_CN = ("超短", "追涨", "低吸", "做T", "长持", "蹭车博一点", "排板抢跑", "翘板反抽", "底部潜伏")
 
 # ASSUMPTION: account mix and personal thresholds.  stop/take are returns relative to
-# the account's cost (超短/追涨 use a trailing reference: max(cost, highest close since buying));
+# the account's cost (超短/追涨/蹭车 use a trailing reference: max(cost, highest close since buying));
 # react = mean reaction delay once a level is hit; hes = chance of not acting today (装死);
 # act = relative weight in everyday (non-triggered) decisions.
-# Most retail investors are reluctant to realise losses (disposition effect [FENG-2005],
-# [BH-2012]): systematic stops are used mainly by short-term traders, and even they hesitate.
 RETAIL_TYPES = {
-    T_SHORT: dict(stop=(-0.04, -0.08), take=(0.03, 0.08), react=120.0, hes=0.35, act=3.0),
-    T_MOM: dict(stop=(-0.07, -0.12), take=(0.10, 0.25), react=600.0, hes=0.50, act=2.0),
-    T_DIP: dict(stop=(-0.15, -0.25), take=(0.06, 0.15), react=1800.0, hes=0.75, act=1.0),
-    T_T: dict(stop=(-0.15, -0.25), take=(0.08, 0.20), react=1200.0, hes=0.70, act=1.5),
-    T_HOLD: dict(stop=None, take=(0.30, 0.80), react=3600.0, hes=0.85, act=0.2),
+    T_SHORT:    dict(stop=(-0.04, -0.08), take=(0.03, 0.08), react=120.0,  hes=0.35, act=3.0),
+    T_MOM:      dict(stop=(-0.07, -0.12), take=(0.10, 0.25), react=600.0,  hes=0.50, act=2.0),
+    T_DIP:      dict(stop=(-0.15, -0.25), take=(0.06, 0.15), react=1800.0, hes=0.75, act=1.0),
+    T_T:        dict(stop=(-0.15, -0.25), take=(0.08, 0.20), react=1200.0, hes=0.70, act=1.5),
+    T_HOLD:     dict(stop=None,           take=(0.30, 0.80), react=3600.0, hes=0.85, act=0.2),
+    # 主动与主力博弈的 4 类聪明/激进散户：
+    T_SCALP:    dict(stop=(-0.025, -0.045), take=(0.025, 0.048), react=45.0,  hes=0.18, act=2.8),  # 蹭车博一点：吃一口就砸在主力脸上
+    T_SEAL_RUN: dict(stop=(-0.03, -0.06),   take=(0.06, 0.14),   react=35.0,  hes=0.15, act=2.4),  # 排板抢跑/核按钮党：封单松动先跑
+    T_REBOUND:  dict(stop=(-0.05, -0.09),   take=(0.03, 0.06),   react=90.0,  hes=0.25, act=2.0),  # 翘板反抽党：专博深水/开板反抽
+    T_AMBUSH:   dict(stop=(-0.10, -0.16),   take=(0.05, 0.12),   react=150.0, hes=0.30, act=1.2),  # 底部潜伏派发党：借主力拉升派发筹码
 }
-MIX_HOT = (0.15, 0.25, 0.18, 0.12, 0.30)
-MIX_NORMAL = (0.05, 0.18, 0.24, 0.15, 0.38)
+MIX_HOT    = (0.10, 0.17, 0.13, 0.10, 0.22, 0.10, 0.07, 0.05, 0.06)
+MIX_NORMAL = (0.04, 0.14, 0.20, 0.14, 0.34, 0.04, 0.02, 0.03, 0.05)
 LARGE_SHARE = 0.08            # accounts with ~8× typical capital: contrarian [JSZZ-2025]
 MARGIN_SHARE = {True: 0.05, False: 0.03}
 MAINTENANCE_RATIO = 1.30      # [MARGIN-RULE]
@@ -109,15 +112,20 @@ class RetailPopulation(Agent):
             p = RETAIL_TYPES[t]
             self.stop[i] = rng.uniform(*p["stop"]) if p["stop"] else 0.0
             self.take[i] = rng.uniform(*p["take"])
-            hold_p = {T_SHORT: 0.5, T_MOM: 0.65, T_DIP: 0.7, T_T: 0.95, T_HOLD: 0.9}[t]
+            hold_p = {
+                T_SHORT: 0.50, T_MOM: 0.65, T_DIP: 0.70, T_T: 0.95, T_HOLD: 0.90,
+                T_SCALP: 0.45, T_SEAL_RUN: 0.40, T_REBOUND: 0.45, T_AMBUSH: 0.85,
+            }[t]
             if rng.random() < hold_p:
                 val = rng.lognormvariate(math.log(50_000.0 * g * scale), 1.0)
                 sh = max(lot, round_lots(board, val / P))
                 self.old[i] = sh
-                if t == T_SHORT:
-                    c = P * math.exp(rng.gauss(0.0, 0.6 * sig))      # bought in the last day or two
-                    if rng.random() < 0.3:
+                if t in (T_SHORT, T_SCALP, T_SEAL_RUN):
+                    c = P * math.exp(rng.gauss(0.0, 0.55 * sig))
+                    if rng.random() < 0.35:
                         self.bday[i] = -1
+                elif t == T_AMBUSH:
+                    c = P * rng.uniform(0.92, 1.01)                  # 底部潜伏，成本贴近现价下方
                 elif costs is not None:
                     c = max(0.05, costs[i])
                 else:
@@ -130,7 +138,6 @@ class RetailPopulation(Agent):
                     self.debt[i] = (1.0 - 1.0 / lev) * c * sh
         self.mean_amt = 34_000.0 * g
         t_cont = R.T_1457 - R.T_0930
-        # decisions/s at activity 1; most retail orders rest passively, ~half end up filled
         self.base_rate = 2.0 * daily_amount_target / (0.75 * self.mean_amt * t_cont)
         self.expiry: list[tuple[float, int]] = []
         self.open_T: list[int] = []
@@ -138,7 +145,8 @@ class RetailPopulation(Agent):
         self.ref_price: float = P
         self.day = 0
         self.activity_log = {"base": 0, "herd": 0, "T": 0, "magnet": 0, "stop": 0, "breakeven": 0,
-                             "take": 0, "short_exit": 0, "forced": 0, "dip_bid": 0}
+                             "take": 0, "short_exit": 0, "forced": 0, "dip_bid": 0,
+                             "scalp": 0, "rebound": 0, "ambush_dump": 0, "nuclear": 0}
         # price-level triggers (rebuilt every morning) and the reaction queue
         self.stop_px: list[int] = []
         self.stop_ix: list[int] = []
@@ -155,7 +163,12 @@ class RetailPopulation(Agent):
         self._contra = 0.0
         self._sig20 = m.sigma * math.sqrt(20.0)
         self._gap_ewma = 0.0
-        self._by_type: list[list[int]] = [[] for _ in range(5)]
+        # 狼来了群体记忆与脱敏（连续假拉升骗炮后，追涨意愿显著衰减、抢跑兑现比例暴增）
+        self.trust = 1.0
+        self._spike_peak = 0.0
+        self._spike_base = 0.0
+        self._spike_t = -1e9
+        self._by_type: list[list[int]] = [[] for _ in range(9)]
         for i in range(n):
             self._by_type[self.typ[i]].append(i)
 
@@ -199,7 +212,10 @@ class RetailPopulation(Agent):
         self.cash[i] -= qty * px + fee
         tot = self.old[i] + self.new[i]
         self.cost[i] = (self.cost[i] * tot + qty * px + fee) / (tot + qty)
-        self.new[i] += qty
+        if R.is_us_symbol(sym):
+            self.old[i] += qty
+        else:
+            self.new[i] += qty
         self.bday[i] = self.day
         self.hi[i] = max(self.hi[i], px)
 
@@ -207,9 +223,10 @@ class RetailPopulation(Agent):
         i = self.ix(owner)
         self.frz[i] = max(0, self.frz[i] - qty)
         self.old[i] -= qty
-        self.cash[i] += qty * px - fee
+        net = qty * px - fee
+        self.cash[i] += net
         if self.margin[i] and self.debt[i] > 0:
-            repay = min(self.debt[i], qty * px)
+            repay = min(self.debt[i], max(0.0, net))
             self.debt[i] -= repay
             self.cash[i] -= repay
         if self.old[i] + self.new[i] <= 0:
@@ -235,6 +252,10 @@ class RetailPopulation(Agent):
         self.open_T = []
         self.react = []
         self.down_days = self.down_days + 1 if close < m.prev_close / 100.0 else 0
+        self.trust = min(1.0, self.trust + 0.08)   # slow overnight recovery of crowd trust
+        self._spike_peak = 0.0
+        self._spike_base = 0.0
+        self._spike_t = -1e9
         self.day += 1
 
     def on_day_start(self, m: "StockMarket") -> None:
@@ -255,7 +276,7 @@ class RetailPopulation(Agent):
             c = self.cost[i]
             t = self.typ[i]
             if self.stop[i] < 0:
-                ref = max(c, self.hi[i]) if t in (T_SHORT, T_MOM) else c
+                ref = max(c, self.hi[i]) if t in (T_SHORT, T_MOM, T_SCALP) else c
                 sp = ref * (1.0 + self.stop[i])
                 if sp < P:
                     st.append((int(sp * 100), i))
@@ -279,12 +300,14 @@ class RetailPopulation(Agent):
         self.hi_seen = m.prev_close
 
     def _morning_queue(self, m: "StockMarket") -> None:
-        """超短 next-day exits and margin calls (强制平仓) are decided before the open."""
+        """超短/蹭车/排板抢跑 next-day exits and margin calls (强制平仓) are decided before the open."""
         rng = self.rng
         P = m.prev_close / 100.0
-        for i in self._by_type[T_SHORT]:
-            if self.old[i] > 0 and self.bday[i] == self.day - 1 and rng.random() < 0.8:
-                self._schedule(m, R.T_0930 + rng.expovariate(1.0 / 600.0), i, "short_exit")
+        for typ in (T_SHORT, T_SCALP, T_SEAL_RUN):
+            for i in self._by_type[typ]:
+                if self.old[i] > 0 and self.bday[i] == self.day - 1 and rng.random() < 0.8:
+                    kind = "nuclear" if (typ == T_SEAL_RUN and m.open_anchor_c < m.prev_close * 0.99) else "short_exit"
+                    self._schedule(m, R.T_0930 + rng.expovariate(1.0 / (300.0 if kind == "nuclear" else 600.0)), i, kind)
         for i in range(self.n):
             if self.margin[i] and self.debt[i] > 0 and self.old[i] > 0:
                 if P * self.old[i] / self.debt[i] < MAINTENANCE_RATIO and rng.random() < 0.7:
@@ -295,12 +318,17 @@ class RetailPopulation(Agent):
 
     def _trigger(self, m: "StockMarket", i: int, kind: str) -> None:
         p = RETAIL_TYPES[self.typ[i]]
-        hes = p["hes"]
+        _, reg_p = m.session_regime()
+        # 午盘冷清期大部分散户未盯盘，犹豫装死率上升、反应延迟显著拉长
+        hes = min(0.95, max(0.05, p["hes"] + reg_p["hes_add"]))
         if kind == "stop":
             hes = hes * (0.5 if self.down_days >= 2 or m.limit_proximity() < -ev.MAGNET_ONSET else 1.0)
+        elif kind == "take" and self.typ[i] in (T_SCALP, T_AMBUSH):
+            hes *= 0.6                                    # 蹭车党与潜伏盘兑现果断，不犹豫
         if self.rng.random() < hes:
             return                                       # 犹豫，今天不动（装死）
-        self._schedule(m, m.t + self.rng.expovariate(1.0 / p["react"]), i, kind)
+        delay = self.rng.expovariate(1.0 / max(10.0, p["react"] * reg_p["react"]))
+        self._schedule(m, m.t + delay, i, kind)
 
     def _scan_levels(self, m: "StockMarket") -> None:
         if m.last is None:
@@ -333,7 +361,11 @@ class RetailPopulation(Agent):
             if s <= 0:
                 continue
             bid, ask = m.book.best_bid(), m.book.best_ask()
-            if kind == "short_exit":
+            if kind == "nuclear":
+                # 核按钮：竞价弱势/炸板次日直接砸买一甚至更低抢跑
+                px = (bid if bid is not None else m.last_or_prev()) - rng.randrange(1, 5)
+                q = s
+            elif kind == "short_exit":
                 if m.sealed_up():
                     continue                              # 连板预期，继续持有
                 strong = m.last_or_prev() >= m.prev_close * 1.02
@@ -346,7 +378,7 @@ class RetailPopulation(Agent):
                 ref = bid if bid is not None else m.last_or_prev()
                 if m.sealed_dn():
                     px = m.dn
-                elif kind == "forced" or self.typ[i] == T_SHORT or (self.typ[i] == T_MOM and rng.random() < 0.5):
+                elif kind == "forced" or self.typ[i] in (T_SHORT, T_SCALP, T_SEAL_RUN) or (self.typ[i] == T_MOM and rng.random() < 0.5):
                     px = ref - rng.randrange(0, 2)                # 割肉：直接卖给买盘
                 else:
                     px = ref + 1 + rng.randrange(0, 3)            # 挂在卖盘，等反弹出
@@ -356,13 +388,16 @@ class RetailPopulation(Agent):
                 px = max(c, (bid + 1) if bid is not None else c)
                 q = s if rng.random() < 0.6 else max(lot, round_lots(board, s * 0.5))
             else:  # take
-                px = (ask if ask is not None else m.last_or_prev()) + (rng.randrange(0, 3) if rng.random() < 0.4 else 0)
-                q = s if rng.random() < 0.4 else max(lot, round_lots(board, s * 0.5))
+                if self.typ[i] in (T_SCALP, T_AMBUSH) and bid is not None:
+                    px = bid                                      # 蹭车党/潜伏盘不挂卖等成交，直接砸在主力买盘上！
+                else:
+                    px = (ask if ask is not None else m.last_or_prev()) + (rng.randrange(0, 3) if rng.random() < 0.4 else 0)
+                q = s if (self.typ[i] in (T_SCALP, T_AMBUSH) or rng.random() < 0.4) else max(lot, round_lots(board, s * 0.5))
             q = min(q, s)
             if q < lot and q != s:
                 continue
             px = clip_price(m, SELL, px)
-            self.activity_log[kind] += 1
+            self.activity_log[kind] = self.activity_log.get(kind, 0) + 1
             r = m.submit(self, f"R{i}", "R", SELL, "LIMIT", px, q, kind)
             o = r.get("order") if r.get("ok") else None
             if o is not None and o.rem > 0 and o.oid in m.book.orders:
@@ -378,6 +413,8 @@ class RetailPopulation(Agent):
         low20 = min(lows) if lows else None
         sig = m.sigma
         pool = self._by_type[T_DIP]
+        if not pool:
+            return
         k = poisson(rng, 0.06 * len(pool))
         for _ in range(k):
             i = pool[rng.randrange(len(pool))]
@@ -404,6 +441,60 @@ class RetailPopulation(Agent):
                 self.activity_log["dip_bid"] += 1
 
     # behaviour -------------------------------------------------------------------
+    def _track_trust(self, m: "StockMarket") -> None:
+        """狼来了脱敏：盘中脉冲急拉后迅速回吐套人，降低该股散户的跟风信任度。"""
+        p = m.mid_c() / 100.0
+        r10 = m.ret_over(600.0)
+        if r10 > max(0.022, 1.5 * m.sigma * math.sqrt(600.0 / 14400.0)) and m.t - self._spike_t > 600.0:
+            self._spike_t = m.t
+            self._spike_base = p / math.exp(r10)
+            self._spike_peak = p
+        elif self._spike_peak > 0:
+            if p > self._spike_peak:
+                self._spike_peak = p
+            elif m.t - self._spike_t <= 1500.0:
+                gain = self._spike_peak - self._spike_base
+                if gain > 0 and (self._spike_peak - p) / gain >= 0.62:
+                    # Failed spike (骗炮): crowd remembers and becomes skeptical!
+                    self.trust = max(0.35, self.trust * 0.80)
+                    self._spike_peak = 0.0
+            else:
+                self._spike_peak = 0.0
+
+    def _adversarial_step(self, m: "StockMarket", dt: float) -> None:
+        """Active adversarial retail cohorts: 蹭车党, 翘板反抽党, 底部潜伏派发党."""
+        _, reg_p = m.session_regime()
+        watch = reg_p["watch"]
+        if watch <= 0:
+            return
+        rng = self.rng
+        r3 = m.ret_over(180.0)
+        r10 = m.ret_over(600.0)
+        day_r = m.day_return()
+        bid, ask = m.book.best_bid(), m.book.best_ask()
+        # 1) 蹭车博一点党：早盘/尾盘看到真实点火(>1.2%且伴随主动买流)立刻冲入抢跑，并在+3%左右快速砸盘兑现
+        if r3 > 0.012 and m.trade_flow_imbalance(60.0) > 0.2 and not m.sealed_up():
+            k = poisson(rng, 0.25 * watch * self.trust * dt)
+            for _ in range(min(3, k)):
+                self.activity_log["scalp"] += 1
+                self._place(m, BUY, None, "scalp", passive=False, prefer=(T_SCALP,))
+        # 2) 底部潜伏派发党：急拉 >+3.5% 或连续放量冲高时，借主力拉升主动把底部筹码砸给买盘
+        if day_r > 0.035 and r10 > 0.015 and bid is not None:
+            dump_mult = 1.0 + (1.0 - self.trust) * 1.5
+            k = poisson(rng, 0.30 * watch * dump_mult * dt)
+            for _ in range(min(4, k)):
+                self.activity_log["ambush_dump"] += 1
+                self._place(m, SELL, bid, "ambush_dump", passive=False, prefer=(T_AMBUSH, T_SCALP))
+        # 3) 翘板反抽党：盘中从高点回落 >4% 或炸板深水/逼近跌停时博大长腿反抽
+        hi = (m.high or m.prev_close) / 100.0
+        cur = m.mid_c() / 100.0
+        drop_from_hi = (cur - hi) / max(0.01, hi)
+        if (drop_from_hi < -0.04 or m.opened_board > 0 or m.limit_proximity() < -0.75) and ask is not None:
+            k = poisson(rng, 0.20 * watch * dt)
+            for _ in range(min(3, k)):
+                self.activity_log["rebound"] += 1
+                self._place(m, BUY, None, "rebound", passive=(rng.random() < 0.4), prefer=(T_REBOUND,))
+
     def _pick(self, prefer: tuple[int, ...] = (), need_cash: float = 0.0, need_shares: bool = False,
               px: float = 0.0, large_bias: float = 0.0) -> int:
         """Random account, weighted by type activity, optionally restricted to some types."""
@@ -431,13 +522,14 @@ class RetailPopulation(Agent):
                     r = px / c - 1.0
                     s20 = max(0.02, self._sig20)
                     h = 1.0 + 2.0 * max(0.0, r) / s20 + 0.8 * max(0.0, -r) / s20
-                    if rng.random() > min(1.0, h / 3.0):
+                    if rng.random() > min(1.0, h / 7.0):
                         continue
             return i
         return -1
 
     def activity(self, m: "StockMarket") -> tuple[float, float, float, float, float]:
-        """(total, base, herd, T, magnet): baseline is low; volume rises with herding, T and the magnet."""
+        """(total, base, herd, T, magnet): modulated by 4-session regime and crowd trust (狼来了)."""
+        _, reg_p = m.session_regime()
         sig5 = m.sigma * math.sqrt(300.0 / 14400.0)
         r5 = m.ret_over(300.0)
         herd = 0.6 * math.tanh(abs(r5) / max(1e-6, sig5))
@@ -449,6 +541,8 @@ class RetailPopulation(Agent):
             if rec[3] != 0 and rec[1] * rec[2] / 100.0 >= ev.LARGE_ORDER_MAX:
                 big += 0.2
         herd += min(0.8, big)
+        # 午盘冷清期大幅抑制无脑跟风，且狼来了脱敏后追涨热情减弱
+        herd *= reg_p["herd"] * self.trust
         p = m.mid_c() / 100.0
         ref = m.vwap() if m.volume > 0 else self.ref_price
         exc = abs(math.log(p / max(1e-6, ref)))
@@ -456,7 +550,7 @@ class RetailPopulation(Agent):
         prox = m.limit_proximity()
         mag = 0.0
         if prox > ev.MAGNET_ONSET:
-            mag = 3.0 * (prox - ev.MAGNET_ONSET) / (1.0 - ev.MAGNET_ONSET)
+            mag = 3.0 * (prox - ev.MAGNET_ONSET) / (1.0 - ev.MAGNET_ONSET) * (0.5 + 0.5 * reg_p["watch"])
         elif prox < -ev.MAGNET_ONSET:
             mag = 1.2 * (-prox - ev.MAGNET_ONSET) / (1.0 - ev.MAGNET_ONSET)
         base = 0.35
@@ -474,6 +568,7 @@ class RetailPopulation(Agent):
         if m.phase == "CONTINUOUS":
             a = math.exp(-dt / BIAS_TAU_SEC)
             self._gap_ewma = a * self._gap_ewma + (1.0 - a) * m.consensus_gap()
+            self._track_trust(m)
         self._expire(m)
         if m.phase in ("OPEN_AUCTION", "OPEN_AUCTION_NC"):
             self._auction_orders(m, dt)
@@ -490,6 +585,7 @@ class RetailPopulation(Agent):
             self._dip_bids(m)
         self._scan_levels(m)
         self._run_reactions(m)
+        self._adversarial_step(m, dt)
         tot, base, herd, t_do, mag = self.activity(m)
         lam = self.base_rate * m.u_shape() * tot * dt
         n = poisson(rng, lam)
@@ -508,7 +604,7 @@ class RetailPopulation(Agent):
         self._close_T(m, dt)
 
     def _auction_orders(self, m: "StockMarket", dt: float) -> None:
-        """Opening call auction: retail orders around the expected open; 超短 grab hot names."""
+        """Opening call auction: retail orders around the expected open; 超短/排板抢跑 act aggressively."""
         rng = self.rng
         lam = self.base_rate * 0.25 * dt * (1.0 + 0.5 * (m.attention - 1.0))
         exp_open = m.auction_anchor_c()
@@ -542,18 +638,17 @@ class RetailPopulation(Agent):
                 scale = max(2.0 / max(1.0, m.mid_c()), 0.1 * m.sigma)
                 gap_z = m.consensus_gap() / scale
                 pb = 0.5 + 0.06 * math.tanh(m.attention - 1.0) - ev.LATENT_FLOW_TILT * math.tanh(gap_z)
-                # a distance that persists draws more latent liquidity in over time (arbitrage capital)
                 pb -= ev.LATENT_FLOW_TILT * math.tanh(self._gap_ewma / scale)
                 side = BUY if rng.random() < pb else SELL
                 bid, ask = m.book.best_bid(), m.book.best_ask()
                 one_tick = bid is not None and ask is not None and ask - bid == 1 and m.tick_bps() > 4.0
                 urgency = 0.5 if one_tick else 0.35
         elif kind == "herd":
-            # 跟风：小账户追近 5 分钟走势（追涨杀跌），超短/追涨型为主 [JSZZ-2025]
-            pb = 0.5 + 0.25 * math.tanh(r5 / max(1e-6, sig5))
+            # 跟风：受狼来了信任度影响；信任度低时冲高反而偏卖
+            pb = 0.5 + 0.25 * self.trust * math.tanh(r5 / max(1e-6, sig5))
             side = BUY if rng.random() < pb else SELL
             urgency = 0.6
-            prefer = (T_SHORT, T_MOM)
+            prefer = (T_SHORT, T_MOM, T_SCALP)
         elif kind == "T":
             # 高抛低吸：挂在离现价有一段距离的位置，等冲高或回落时成交
             side = SELL if p_mid > ref else BUY
@@ -609,18 +704,19 @@ class RetailPopulation(Agent):
                         px = self._passive_price(m, SELL, bid, ask)
             px = clip_price(m, side, px)
         p = px / 100.0
+        p_cny = p * m.fx_rate
         if side == BUY:
             amt = rng.lognormvariate(math.log(self.mean_amt / 1.38), 0.8)
-            i = self._pick(prefer, need_cash=max(lot * p, 1.0) * 1.003 + 5, large_bias=large_bias)
+            i = self._pick(prefer, need_cash=max(lot * p_cny, 1.0) * 1.003 + 5, large_bias=large_bias)
             if i < 0:
                 return
             if self.large[i]:
                 amt *= 3.0
             free = self.cash[i] - self.fcash[i] - 6.0
             amt = min(amt, free * (0.3 + 0.7 * rng.random()))
-            q = round_lots(board, amt / p)
+            q = round_lots(board, amt / max(0.01, p_cny))
             if q <= 0:
-                q = lot if free >= lot * p * 1.001 else 0
+                q = lot if free >= lot * p_cny * 1.001 else 0
             if q <= 0:
                 return
             if kind == "T":
@@ -630,16 +726,15 @@ class RetailPopulation(Agent):
         else:
             if m.sealed_up() and rng.random() < self._seal_hold_prob(m):
                 return                          # 封单坚决：持有人等明天溢价
-            i = self._pick(prefer, need_shares=True, px=p, large_bias=large_bias)
+            i = self._pick(prefer, need_shares=True, px=p_cny, large_bias=large_bias)
             if i < 0:
                 return
             s = self.old[i] - self.frz[i]
             if kind == "T":
                 q = round_lots(board, s * (0.15 + 0.25 * rng.random()))
             else:
-                # sell size in value comparable to buys (balanced flow); small positions go whole
                 val = rng.lognormvariate(math.log(self.mean_amt / 1.38), 0.8) * (3.0 if self.large[i] else 1.0)
-                q = s if (s * p <= val or rng.random() < 0.08) else round_lots(board, val / p)
+                q = s if (s * p_cny <= val or rng.random() < 0.08) else round_lots(board, val / max(0.01, p_cny))
             q = min(q, s)
             if q <= 0:
                 q = s if s < lot else 0
@@ -787,7 +882,7 @@ class RetailPopulation(Agent):
     # diagnostics (offline only) ------------------------------------------------------
     def type_summary(self, price: float) -> dict:
         out = {}
-        for t in range(5):
+        for t in range(len(TYPE_CN)):
             idx = [i for i in self._by_type[t] if self.old[i] + self.new[i] > 0]
             sh = sum(self.old[i] + self.new[i] for i in idx)
             prof = sum(1 for i in idx if self.cost[i] <= price)

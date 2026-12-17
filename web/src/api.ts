@@ -1,6 +1,6 @@
 import type {
   Account, Bar, Chips, FillRec, Flow, Frame, ListRow, Minute, Minute5, NewsItem, OrderRec, Profile, Quote,
-  Regulation, Status, Tick,
+  Regulation, Status, Tick, Workbench,
 } from './types'
 import { isStaticBrowserMode, workerBridge } from './workerClient'
 
@@ -51,6 +51,22 @@ export const api = {
     staticMode
       ? workerBridge.rpc<Status>('control', { action, value: value === undefined ? null : value })
       : post<Status>('/api/control', { action, value: value === undefined ? null : value }),
+  workbench: (symbol?: string) =>
+    staticMode
+      ? workerBridge.rpc<Workbench>('workbench', { symbol: symbol ?? null })
+      : j<Workbench>(symbol ? `/api/workbench?symbol=${symbol}` : '/api/workbench'),
+  roleSelect: (body: { role_id: string; tier: number; custom_cash?: number; quick_deploy?: boolean }) =>
+    staticMode ? workerBridge.rpc<any>('role_select', body) : post<any>('/api/role/select', body),
+  derivAction: (body: Record<string, unknown>) =>
+    staticMode ? workerBridge.rpc<any>('deriv_action', body) : post<any>('/api/deriv/action', body),
+  fundingAction: (body: Record<string, unknown>) =>
+    staticMode ? workerBridge.rpc<any>('funding_action', body) : post<any>('/api/funding/action', body),
+  quantAction: (body: Record<string, unknown>) =>
+    staticMode ? workerBridge.rpc<any>('quant_action', body) : post<any>('/api/quant/action', body),
+  mmAction: (body: Record<string, unknown>) =>
+    staticMode ? workerBridge.rpc<any>('mm_action', body) : post<any>('/api/mm/action', body),
+  guideAction: (body: Record<string, unknown>) =>
+    staticMode ? workerBridge.rpc<any>('guide_action', body) : post<any>('/api/guide/action', body),
 }
 
 export function openSocket(onFrame: (m: Frame) => void, onState: (ok: boolean) => void): { sub: (s: string) => void; close: () => void } {
@@ -177,10 +193,11 @@ export function searchStocks<T extends { symbol: string; code: string; name: str
 }
 
 /** board badge for list rows */
-export function boardTag(board_cn: string | undefined, name = ''): string | null {
-  if (/ST/i.test(name)) return 'ST'
-  if (board_cn === '科创板') return '科'
-  if (board_cn === '创业板') return '创'
-  if (board_cn === '北交所') return '北'
+export function boardTag(board_cn: string | undefined, name = '', board = ''): string | null {
+  if (board === 'US' || board_cn === '美股') return '美'
+  if (/ST/i.test(name) || board === 'ST') return 'ST'
+  if (board === 'STAR' || board_cn === '科创板') return '科'
+  if (board === 'CHINEXT' || board_cn === '创业板') return '创'
+  if (board === 'BSE' || board_cn === '北交所') return '北'
   return null
 }

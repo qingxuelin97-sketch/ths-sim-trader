@@ -81,7 +81,11 @@ class Account:
         self.cash -= amount + fee
         self.fees_paid += fee
         h = self.h(sym)
-        h.new += qty
+        # US equities settle T+0 (immediately sellable); A-shares follow strict T+1
+        if sym.lower().startswith("us") and len(sym) >= 3 and sym[2:].isalpha():
+            h.old += qty
+        else:
+            h.new += qty
         h.cost += amount + fee
         h.bought_today += qty
 

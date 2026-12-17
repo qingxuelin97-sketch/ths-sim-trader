@@ -62,11 +62,15 @@ class StockMarket:
         self.order_agent: dict[int, "Agent"] = {}
         self.reserved: dict[int, float] = {}          # buy oid -> reserved cash left
         self.order_type: dict[int, str] = {}
+        self.order_filled_amt: dict[int, float] = {}  # oid -> cumulative filled notional for min-commission calc
+        self.order_comm_paid: dict[int, float] = {}   # oid -> cumulative commission already charged
         self.cage_pending: list[Order] = []            # 深交所：超出价格笼子暂存的申报
         self.preopen_queue: list[tuple] = []           # 9:25-9:30 券商暂存
         self.granularity = 1.0                         # >1 → coarser background simulation
         self.prev_close = spec.prev_close_c
         self.dn, self.up = spec.limits()
+        self.is_us = spec.board == "US"
+        self.fx_rate = R.USD_CNY_FX if self.is_us else 1.0
         self.suspended = False
         self.sigma = spec.sigma_d
         self.V = spec.adv_shares
@@ -121,9 +125,14 @@ class StockMarket:
         self.order_count = 0
         self.cancel_count = 0
         self.close_ref: Optional[int] = None
+        self.flash_cancels: dict[tuple[int, int], deque] = {}  # (side, price) -> deque of (t, qty) cancelled within 15s
+        self.recent_side_flow: deque = deque(maxlen=400)       # (t, side, qty) aggressive fills
         self._cache: dict = {}
 
     # ----------------------------------------------------------------- prices
+    def session_regime(self) -> tuple[str, dict]:
+        return R.session_regime(self.t)
+
     def last_or_prev(self) -> int:
         return self.last if self.last is not None else self.prev_close
 
@@ -147,7 +156,7 @@ class StockMarket:
             return math.copysign(math.sqrt(abs(x) / V), x) if x else 0.0
 
         x = ev.SQRT_LAW_Y * self.sigma * ((1.0 - psi) * f(self.S) + psi * f(self.S_slow))
-        band = R.LIMIT_PCT[self.spec.board]
+        band = R.LIMIT_PCT.get(self.spec.board, 0.20)
         return max(-band, min(band, x))
 
     def centre_c(self) -> float:
@@ -163,12 +172,99 @@ class StockMarket:
         reference, so a close that sat away from consensus does not snap back at the open."""
         return self.open_anchor_c
 
+    def trade_flow_imbalance(self, seconds: float = 60.0) -> float:
+        """Signed real aggressive trade imbalance in [-1, 1] over the last `seconds`."""
+        key = ("tfi", seconds)
+        hit = self._cache.get(key)
+        if hit is not None:
+            return hit
+        buy_q = 0
+        sell_q = 0
+        t0 = self.t - seconds
+        for tt, sd, q in reversed(self.recent_side_flow):
+            if tt < t0:
+                break
+            if sd == BUY:
+                buy_q += q
+            elif sd == SELL:
+                sell_q += q
+        val = (buy_q - sell_q) / (buy_q + sell_q) if (buy_q + sell_q) > 0 else 0.0
+        self._cache[key] = val
+        return val
+
+    def effective_qty_at(self, side: int, price: int) -> float:
+        """Credibility-weighted resting depth at (side, price) with anti-spoofing filters.
+
+        - Brand-new resting orders (<20s) are watched skeptically before gaining full weight.
+        - A lone dominant order (>50% of the level and disproportionately large) is discounted
+          heavily so unexecuted fake walls cannot freely push micro-price or bait quants.
+        - Price levels with recent flash cancels (<15s lifetime) carry an additional discount.
+        - Real aggressive trade confirmation on the same side restores weight toward 1.0.
+        """
+        lv = self.book.levels[side].get(price)
+        if not lv:
+            return 0.0
+        tot = self.book.totals[side].get(price, 0)
+        if tot <= 0:
+            return 0.0
+        by_owner: dict[str, int] = {}
+        eff = 0.0
+        t_now = self.t
+        for o in lv:
+            by_owner[o.owner] = by_owner.get(o.owner, 0) + o.rem
+        # Typical single-level scale: ~15 seconds of ADV
+        typical = max(500.0, self.V / 960.0)
+        # Flash-cancel skepticism at this (side, price) over the last 90s
+        fc = self.flash_cancels.get((side, price))
+        fc_q = 0
+        if fc:
+            while fc and t_now - fc[0][0] > 90.0:
+                fc.popleft()
+            fc_q = sum(q for _, q in fc)
+        flash_mult = 0.45 if (fc_q > 0.5 * tot and fc_q > typical) else 1.0
+        # Trade-flow confirmation: real aggressive buying validates bid support, real selling validates ask resistance
+        tfi = self.trade_flow_imbalance(60.0)
+        confirmed = (side == BUY and tfi > 0.25) or (side == SELL and tfi < -0.25)
+        for o in lv:
+            age = max(0.0, t_now - o.ts)
+            age_w = 0.25 + 0.75 * min(1.0, age / 20.0)
+            if confirmed:
+                age_w = min(1.0, age_w + 0.35)
+            owner_share = by_owner[o.owner] / tot
+            # Lone huge wall (e.g. player drops a giant unexecuted bid at B1): heavily discount excess
+            if owner_share > 0.50 and by_owner[o.owner] > 2.5 * typical and len(by_owner) >= 1:
+                dom_w = 0.18 if not confirmed else 0.45
+                if age < 12.0 and not confirmed:
+                    dom_w = 0.10
+            else:
+                dom_w = 1.0
+            eff += o.rem * age_w * dom_w * flash_mult
+        return eff
+
+    def spoof_pressure(self, side: Optional[int] = None) -> float:
+        """0..1 estimate of how suspiciously 'spoofy' top-of-book is; if side is None, returns signed (BUY - SELL)."""
+        if side is None:
+            return self.spoof_pressure(BUY) - self.spoof_pressure(SELL)
+        p = self.book.best(side)
+        if p is None:
+            return 0.0
+        raw = self.book.qty_at(side, p)
+        if raw <= 0:
+            return 0.0
+        eff = self.effective_qty_at(side, p)
+        discount = max(0.0, 1.0 - eff / max(1.0, float(raw)))
+        tfi = self.trade_flow_imbalance(60.0)
+        # Confirmed by aggressive trades -> not spoofing
+        if (side == BUY and tfi > 0.3) or (side == SELL and tfi < -0.3):
+            discount *= 0.35
+        return min(1.0, discount)
+
     def microprice_c(self) -> float:
         b, a = self.book.best_bid(), self.book.best_ask()
         if b is None or a is None:
             return self.mid_c()
-        qb, qa = self.book.qty_at(BUY, b), self.book.qty_at(SELL, a)
-        if qb + qa <= 0:
+        qb, qa = self.effective_qty_at(BUY, b), self.effective_qty_at(SELL, a)
+        if qb + qa <= 1e-6:
             return (a + b) / 2.0
         return (b * qa + a * qb) / (qa + qb)
 
@@ -177,24 +273,29 @@ class StockMarket:
         return c["h0_c"] if c else 1.0
 
     def mm_centre_c(self) -> float:
-        """Market makers quote between the micro-price and their fair-value estimate (latent centre)."""
+        """Market makers quote between the credible micro-price and their fair-value estimate (latent centre)."""
         micro = self.microprice_c()
         cen = self.centre_c()
-        # after a jump in fair value (news, market move) market makers reprice at once: the further
-        # the book is from fair value, the less weight its micro-price keeps
         sig5 = self.sigma * math.sqrt(300.0 / 14400.0)
         gap = abs(math.log(max(1.0, micro) / max(1.0, cen)))
-        w = ev.MM_MICRO_WEIGHT * math.exp(-gap / max(1e-6, 2.0 * sig5))
+        # Reduce micro-price trust further if top-of-book shows spoofing pressure
+        sp = max(self.spoof_pressure(BUY), self.spoof_pressure(SELL))
+        w_base = ev.MM_MICRO_WEIGHT * (1.0 - 0.65 * sp)
+        w = w_base * math.exp(-gap / max(1e-6, 2.0 * sig5))
         return w * micro + (1.0 - w) * cen
 
     def quote_centre_c(self) -> float:
         w = ev.MICROPRICE_WEIGHT
         return w * self.microprice_c() + (1.0 - w) * self.centre_c()
 
-    def imbalance(self, levels: int = 1) -> float:
-        qb = self.book.depth_qty(BUY, levels)
-        qa = self.book.depth_qty(SELL, levels)
-        if qb + qa == 0:
+    def imbalance(self, levels: int = 1, credible: bool = True) -> float:
+        if not credible:
+            qb = self.book.depth_qty(BUY, levels)
+            qa = self.book.depth_qty(SELL, levels)
+            return (qb - qa) / (qb + qa) if qb + qa > 0 else 0.0
+        qb = sum(self.effective_qty_at(BUY, p) for p, _, _ in self.book.depth(BUY, levels))
+        qa = sum(self.effective_qty_at(SELL, p) for p, _, _ in self.book.depth(SELL, levels))
+        if qb + qa <= 1e-6:
             return 0.0
         return (qb - qa) / (qb + qa)
 
@@ -362,10 +463,11 @@ class StockMarket:
                     price = lim
                     if otype in ("B5_IOC", "B5_TL"):
                         max_levels = 5
-        # reservation (finite capital / holdings)
+        # reservation (finite capital / holdings; US equities convert USD price to unified CNY account via fx_rate)
+        fx = self.fx_rate
         if side == BUY:
-            fee_pad = agent.fees.commission_min + price * qty / 100.0 * 0.0004
-            need = price * qty / 100.0 + fee_pad
+            fee_pad = (1.0 * fx if self.is_us else agent.fees.commission_min) + price * qty / 100.0 * fx * 0.0005
+            need = price * qty / 100.0 * fx + fee_pad
             if not agent.reserve_buy(owner, need):
                 return {"ok": False, "err": "可用资金不足"}
         else:
@@ -403,6 +505,7 @@ class StockMarket:
         stp: list[Order] = []
         fills = self.book.match(o, lim, self.t, max_levels=max_levels, stp_cancels=stp)
         for r in stp:
+            self.eng.regulator.on_stp(self, r)
             self._finish(r, "stp_cancelled")
         if fills:
             self._on_fills(fills, o)
@@ -432,6 +535,9 @@ class StockMarket:
         if o is None:
             return False
         self.cancel_count += 1
+        if self.phase == "CONTINUOUS" and self.t - o.ts < 15.0 and o.rem > 0:
+            dq = self.flash_cancels.setdefault((o.side, o.price), deque(maxlen=60))
+            dq.append((self.t, o.rem))
         self.eng.regulator.on_cancel(self, o)
         self._finish(o, "cancelled")
         return True
@@ -439,6 +545,8 @@ class StockMarket:
     def _finish(self, o: Order, reason: str) -> None:
         agent = self.order_agent.pop(o.oid, None)
         self.order_type.pop(o.oid, None)
+        self.order_filled_amt.pop(o.oid, None)
+        self.order_comm_paid.pop(o.oid, None)
         if agent is None:
             return
         if o.side == BUY:
@@ -449,30 +557,46 @@ class StockMarket:
             agent.release_sell(o.owner, self.sym, o.rem)
         agent.on_done(o, reason)
 
+    def _calc_fill_fee(self, agent: "Agent", o: Order, side: int, amt: float) -> float:
+        """Compute incremental fee for a partial/full fill so commission_min applies once per order."""
+        prev_amt = self.order_filled_amt.get(o.oid, 0.0)
+        cum_amt = prev_amt + amt
+        self.order_filled_amt[o.oid] = cum_amt
+        prev_comm = self.order_comm_paid.get(o.oid, 0.0)
+        if self.is_us:
+            cum_comm = max(1.0 * self.fx_rate, round(cum_amt * 0.0002, 2)) if cum_amt > 0 else 0.0
+        else:
+            cum_comm = max(agent.fees.commission_min, round(cum_amt * agent.fees.commission_rate, 2)) if cum_amt > 0 else 0.0
+        delta_comm = max(0.0, round(cum_comm - prev_comm, 2))
+        self.order_comm_paid[o.oid] = prev_comm + delta_comm
+        _, stamp, transfer = agent.fees.calc(side, amt, is_us=self.is_us)
+        return delta_comm + stamp + transfer
+
     # ------------------------------------------------------------- settlement
     def _on_fills(self, fills: list[Fill], aggressor: Optional[Order]) -> None:
         agg_amt = 0.0
+        fx = self.fx_rate
         for f in fills:
             px = f.price / 100.0
+            px_cny = px * fx
             amt = px * f.qty
+            amt_cny = amt * fx
             ba = self.order_agent.get(f.buy.oid)
             sa = self.order_agent.get(f.sell.oid)
             if ba is not None:
-                fee = ba.fees.calc(BUY, amt)
-                fee_t = sum(fee)
-                # release reservation proportional to the order's own limit price
-                res_part = f.buy.price / 100.0 * f.qty + fee_t
+                fee_t = self._calc_fill_fee(ba, f.buy, BUY, amt_cny)
+                res_part = f.buy.price / 100.0 * fx * f.qty + fee_t
                 left = self.reserved.get(f.buy.oid, 0.0)
                 use = min(left, res_part) if f.buy.rem > 0 else left
                 self.reserved[f.buy.oid] = left - use
-                ba.settle_buy(f.buy.owner, self.sym, f.qty, px, fee_t, use)
+                ba.settle_buy(f.buy.owner, self.sym, f.qty, px_cny, fee_t, use)
                 ba.on_fill(f.buy, f.qty, f.price, self)
             if sa is not None:
-                fee = sa.fees.calc(SELL, amt)
-                sa.settle_sell(f.sell.owner, self.sym, f.qty, px, sum(fee))
+                fee_s = self._calc_fill_fee(sa, f.sell, SELL, amt_cny)
+                sa.settle_sell(f.sell.owner, self.sym, f.qty, px_cny, fee_s)
                 sa.on_fill(f.sell, f.qty, f.price, self)
             self._record_trade(f)
-            agg_amt += amt
+            agg_amt += amt_cny
             self.eng.regulator.on_fill(self, f)
         for f in fills:
             for o in (f.buy, f.sell):
@@ -480,10 +604,6 @@ class StockMarket:
                     self._finish(o, "filled")
         if aggressor is not None and fills:
             q = sum(f.qty for f in fills)
-            # Trades that close a gap between the visible price and the consensus consume stale
-            # visible liquidity rather than latent liquidity: they move the price, not the
-            # consensus ([DONIER-2015] latent vs visible book).  Trades away from consensus
-            # (a metaorder pushing price) count fully.
             w = 1.0
             gap = self.consensus_gap()
             if (aggressor.side == BUY and gap < 0) or (aggressor.side == SELL and gap > 0):
@@ -491,6 +611,7 @@ class StockMarket:
                 w = 1.0 - 0.8 * min(1.0, abs(gap) / (3.0 * scale))
             self.S += aggressor.side * q * w
             self.S_slow += aggressor.side * q * w
+            self.recent_side_flow.append((self.t, aggressor.side, q))
             b = size_bucket(agg_amt)
             self.flow[b][0 if aggressor.side == BUY else 1] += agg_amt
             self.tape.append((self.t, fills[-1].price, q, aggressor.side, aggressor.cls))
@@ -540,21 +661,28 @@ class StockMarket:
         self.auction_indicative = (price, vol, imb)
         if not final or price is None:
             return
-        fills = self.book.auction_uncross(price, self.t)
+        stp: list[Order] = []
+        fills = self.book.auction_uncross(price, self.t, stp_cancels=stp)
+        for r in stp:
+            self.eng.regulator.on_stp(self, r)
+            self._finish(r, "stp_cancelled")
+        fx = self.fx_rate
         for f in fills:
             ba = self.order_agent.get(f.buy.oid)
             sa = self.order_agent.get(f.sell.oid)
-            amt = f.price / 100.0 * f.qty
+            px_cny = f.price / 100.0 * fx
+            amt_cny = px_cny * f.qty
             if ba is not None:
-                fee_t = sum(ba.fees.calc(BUY, amt))
-                res_part = f.buy.price / 100.0 * f.qty + fee_t
+                fee_t = self._calc_fill_fee(ba, f.buy, BUY, amt_cny)
+                res_part = f.buy.price / 100.0 * fx * f.qty + fee_t
                 left = self.reserved.get(f.buy.oid, 0.0)
                 use = min(left, res_part) if f.buy.rem > 0 else left
                 self.reserved[f.buy.oid] = left - use
-                ba.settle_buy(f.buy.owner, self.sym, f.qty, f.price / 100.0, fee_t, use)
+                ba.settle_buy(f.buy.owner, self.sym, f.qty, px_cny, fee_t, use)
                 ba.on_fill(f.buy, f.qty, f.price, self)
             if sa is not None:
-                sa.settle_sell(f.sell.owner, self.sym, f.qty, f.price / 100.0, sum(sa.fees.calc(SELL, amt)))
+                fee_s = self._calc_fill_fee(sa, f.sell, SELL, amt_cny)
+                sa.settle_sell(f.sell.owner, self.sym, f.qty, px_cny, fee_s)
                 sa.on_fill(f.sell, f.qty, f.price, self)
             self._record_trade(f)
             self.eng.regulator.on_fill(self, f)
@@ -604,14 +732,19 @@ class StockMarket:
             lo, hi = R.price_cage(o.side, self.spec.board, self.book.best_bid(), self.book.best_ask(),
                                   self.last, self.prev_close)
             if lo <= o.price <= hi:
+                ag = self.order_agent.get(o.oid)
+                if ag is not None:
+                    ag.on_cage_release(o)
                 stp: list[Order] = []
                 fills = self.book.match(o, o.price, self.t, stp_cancels=stp)
                 for r in stp:
+                    self.eng.regulator.on_stp(self, r)
                     self._finish(r, "stp_cancelled")
                 if fills:
                     self._on_fills(fills, o)
                 if o.rem > 0:
                     self.book.rest(o)
+                    self.eng.regulator.after_rest(self, o)
                 else:
                     self._finish(o, "filled")
             else:

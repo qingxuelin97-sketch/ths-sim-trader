@@ -19,8 +19,12 @@ from .retail import RetailPopulation
 from .agents import (HotMoney, Institution, QuantAlpha, QuantMM, UserAgent,
                      lot_of, round_lots)
 from .book import BUY, SELL, Order
+from .derivatives import DerivativesDesk
+from .funding import FundingPressureSystem
 from .market import CLASS_CN, StockMarket
+from .quant_sys import QuantStrategySystem
 from .regulation import Regulator
+from .roles import RoleManager
 from .universe import INDICES, StockSpec, build_universe, load_index_history
 
 STATE_FILE = Path(__file__).resolve().parent.parent / "data" / "v2_state.json"
@@ -86,6 +90,11 @@ class SimEngine:
             self._apply_saved(saved)
         for m in self.markets.values():
             self._build_agents(m)
+        self.derivatives = DerivativesDesk(self)
+        self.funding = FundingPressureSystem(self)
+        self.quant_sys = QuantStrategySystem(self)
+        self.role_mgr = RoleManager(self)
+        self.funding.configure_for_role(self.role_mgr.role_id, self.user_initial)
         self._start_day(first=True)
 
     # ------------------------------------------------------------------ util
@@ -105,7 +114,8 @@ class SimEngine:
         spec = m.spec
         rng = random.Random(self.rng.random())
         P = m.prev_close / 100.0
-        A = spec.adv_shares * P
+        P_cny = P * m.fx_rate
+        A = spec.adv_shares * P_cny
         V = spec.adv_shares
         g = max(1.0, A / 15e8)
         sR, sQ, sI, sH = ev.TURNOVER_SHARE_TARGET[spec.style]
@@ -115,8 +125,9 @@ class SimEngine:
         lot = lot_of(spec.board)
         m.agents = []
         # 散户
-        n_r = int(min(40000, max(2000, 5 * sR * A / (g * 0.72 * 82_000.0))))
-        dist = CH.build(spec.history, spec.float_shares, spec.board) if spec.history else None
+        n_r = int(min(25000, max(2000, 5 * sR * A / (g * 0.72 * 82_000.0))))
+        divs = (spec.holders or {}).get("dividends")
+        dist = CH.build(spec.history, spec.float_shares, spec.board, dividends=divs) if spec.history else None
         m.chips0 = dist
         retail = RetailPopulation("R", m, random.Random(rng.random()), n_r, g, sR * A, dist)
         m.agents.append(retail)
@@ -128,23 +139,22 @@ class SimEngine:
         n_mm = {"large": 4, "mid": 3, "small": 2}[spec.style]
         for k in range(n_mm):
             base_inv = max(lot, round_lots(spec.board, 0.6 * sQ * V / n_mm))
-            # queue-depth scale: large-tick stocks (spread = 1 tick) carry minutes of volume per level
             tick_frac = 1.0 / max(1.0, sig_trade_c)
             touch = max(lot, round_lots(spec.board, vpm * (0.10 + 0.35 * min(1.0, tick_frac)) * 2.0 / n_mm))
             m.agents.append(QuantMM(f"Q{k + 1}.{spec.code}", m, random.Random(rng.random()), base_inv,
-                                    base_inv * P * 3.0, touch, h0))
+                                    base_inv * P_cny * 3.0, touch, h0))
         # 量化短线
         for k in range(2):
             base_inv = max(lot, round_lots(spec.board, 0.1 * sQ * V))
-            m.agents.append(QuantAlpha(f"Q{8 + k}.{spec.code}", m, random.Random(rng.random()), base_inv, base_inv * P * 1.5,
+            m.agents.append(QuantAlpha(f"Q{8 + k}.{spec.code}", m, random.Random(rng.random()), base_inv, base_inv * P_cny * 1.5,
                                        max(lot, round_lots(spec.board, 0.06 * vpm)), 0.6))
         # 机构
         n_i = {"large": 12, "mid": 6, "small": 3}[spec.style]
         hold = max(lot, round_lots(spec.board, 20 * sI * V / n_i))
         for k in range(n_i):
-            m.agents.append(Institution(f"I{k + 1}.{spec.code}", m, random.Random(rng.random()), hold, hold * P * 1.0))
+            m.agents.append(Institution(f"I{k + 1}.{spec.code}", m, random.Random(rng.random()), hold, hold * P_cny * 1.0))
         # 游资（是否进场按交易日决定，见 _plan_day）
-        float_cap = spec.float_shares * P
+        float_cap = spec.float_shares * P_cny
         n_h = 3 if spec.hot else 1
         m.hot_today = False
         m.hot_late_entry = False
@@ -152,7 +162,16 @@ class SimEngine:
             cash = min(2e8, max(2e7, 0.005 * float_cap)) * rng.uniform(0.6, 1.4)
             m.agents.append(HotMoney(f"H{k + 1}.{spec.code}", m, random.Random(rng.random()), cash))
         # 股东：大股东（减持需预披露）与其他产业资本/IPO前股东/个人大户（data/holders 快照）
-        m.agents.extend(build_holders(m, random.Random(rng.random()), dist))
+        holders = build_holders(m, random.Random(rng.random()), dist)
+        saved_hs = getattr(self, "_saved_holders", {}).get(m.sym, {})
+        for ha in holders:
+            st = saved_hs.get(ha.aid)
+            if st:
+                ha.acct.h(m.sym).old = int(st.get("old", ha.acct.h(m.sym).old))
+                ha.sold_log = [(int(d), int(q)) for d, q in st.get("sold_log", [])]
+                if "plan" in st and hasattr(ha, "plan"):
+                    ha.plan = dict(st["plan"])
+        m.agents.extend(holders)
         ua = UserAgent(self.user, self._on_user_event)
         m.agents.append(ua)
         self.user_agents[m.sym] = ua
@@ -227,12 +246,14 @@ class SimEngine:
         suspend = {a["symbol"] for a in self.regulator.announcements
                    if a.get("suspend") and a["day"] == self.day_index - 1}
         for m in self.markets.values():
-            m.suspended = m.sym in suspend
+            m.suspended = (m.sym in suspend) or self.regulator.is_stock_suspended(m.sym)
             m.start_day(self.day_index, self.date, overnight)
             for a in self.regulator.announcements:
                 if a["symbol"] == m.sym and a["day"] == self.day_index - 1:
                     m.attention += 1.5
                     m.announcements.append(a)
+                    if a.get("belief_shock") and not m.suspended:
+                        m.inject_public(float(a["belief_shock"]) * m.sigma, attention=1.5)
             self._plan_day(m)
         self.emit({"type": "day", "day": self.day_index, "date": self.date})
 
@@ -254,11 +275,19 @@ class SimEngine:
         for o in list(self.user_orders.values()):
             if o["status"] in ("已报", "部成", "暂存"):
                 o["status"] = "已撤(收盘)" if o["filled"] == 0 else "部撤(收盘)"
+        deriv_res = self.derivatives.end_of_day()
+        fund_res = self.funding.end_of_day(day_bench.get("sh000300", 0.0))
+        self.quant_sys.end_of_day()
+        self.role_mgr.end_of_day(deriv_res, fund_res)
         self.save()
         self.emit({"type": "close", "day": self.day_index, "date": self.date})
 
     @staticmethod
     def _bench_for(spec: StockSpec, b: dict[str, float]) -> float:
+        if spec.board == "US":
+            return b.get("usSPX", 0.0)
+        if spec.board == "BSE":
+            return b.get("bj899050", 0.0)
         if spec.board == "STAR":
             return b.get("sh000688", 0.0)
         if spec.board == "CHINEXT":
@@ -303,6 +332,9 @@ class SimEngine:
                         self.emit({"type": "news", "symbol": m.sym, "title": title})
                 m.step(h, dM)
             self.t = t_new
+            self.derivatives.step(h)
+            self.quant_sys.step(h)
+            self.role_mgr.step(h)
             remaining -= h
             if self.user_preopen and R.phase(self.t) == "CONTINUOUS":
                 q, self.user_preopen = self.user_preopen, []
@@ -340,12 +372,13 @@ class SimEngine:
             rec["avg_price"] = round(rec["amount"] / rec["filled"], 3)
             rec["status"] = "已成" if rec["filled"] >= rec["qty"] else "部成"
             m = self.markets[rec["symbol"]]
-            fee = sum(UserAgent.fees.calc(o.side, amt))
+            fee = sum(UserAgent.fees.calc(o.side, amt * m.fx_rate))
             f = {"time": R.clock_str(m.t), "date": self.date, "oid": o.oid, "symbol": rec["symbol"],
                  "name": rec["name"], "side": rec["side"], "price": price / 100.0, "qty": qty,
                  "amount": round(amt, 2), "fee": round(fee, 2)}
             self.user_fills.append(f)
             self.user_events.append({"type": "fill", **f})
+            self.role_mgr.mm_desk.on_user_fill(rec["symbol"], amt * m.fx_rate)
             self.emit({"type": "user_fill", "fill": f})
         elif kind in ("cancelled", "expired", "stp_cancelled", "rejected"):
             if rec["filled"] == 0:
@@ -355,6 +388,10 @@ class SimEngine:
             self.emit({"type": "user_order", "order": rec})
         elif kind == "filled":
             rec["status"] = "已成"
+        elif kind == "cage_released":
+            if rec["status"] == "暂存":
+                rec["status"] = "已报"
+                rec["msg"] = "价格回到笼子范围内，已进入交易所盘口"
         elif kind == "accept":
             pass
 
@@ -377,6 +414,27 @@ class SimEngine:
         if m.phase == "PRE_OPEN":
             if otype != "LIMIT":
                 return {"ok": False, "err": "开盘前仅接受限价委托"}
+            if pc is None or pc > m.up or pc < m.dn:
+                return {"ok": False, "err": f"委托价格超出涨跌停限制 [{m.dn / 100:.2f}, {m.up / 100:.2f}]"}
+            sellable = self.user.h(sym).sellable if sd == SELL else 0
+            err = R.validate_qty(m.spec.board, m.spec.exchange, sd, int(qty), sellable, False)
+            if err:
+                return {"ok": False, "err": err}
+            if sd == BUY:
+                queued_cash = sum(
+                    (p or 0.0) * q * 1.0005 + UserAgent.fees.commission_min
+                    for _, s_, _, p, q, _ in self.user_preopen if s_.upper() in ("BUY", "B", "买入")
+                )
+                need = (pc / 100.0) * int(qty) * 1.0005 + UserAgent.fees.commission_min
+                if need + queued_cash > self.user.free_cash + 1e-6:
+                    return {"ok": False, "err": "可用资金不足"}
+            else:
+                queued_sh = sum(
+                    q for sy, s_, _, _, q, _ in self.user_preopen
+                    if sy == sym and s_.upper() not in ("BUY", "B", "买入")
+                )
+                if int(qty) + queued_sh > sellable:
+                    return {"ok": False, "err": "可卖数量不足"}
             rec["oid"] = -(len(self.user_preopen) + 1) - 1000 * self.day_index
             rec["status"] = "暂存"
             rec["msg"] = "9:25-9:30 交易所不接收申报，已暂存，9:30 自动报送"
@@ -410,6 +468,15 @@ class SimEngine:
         m = self.markets[rec["symbol"]]
         if rec["status"] not in ("已报", "部成", "暂存"):
             return {"ok": False, "err": "该委托当前状态不可撤"}
+        # 9:25-9:30 券商暂存单尚未送至交易所，允许撤回
+        if oid < 0:
+            before = len(self.user_preopen)
+            self.user_preopen = [x for x in self.user_preopen if x[5] != oid]
+            if len(self.user_preopen) < before:
+                rec["status"] = "已撤"
+                rec["msg"] = "开盘前暂存单已撤回"
+                return {"ok": True, "order": rec}
+            return {"ok": False, "err": "该暂存单已报送或不存在"}
         if not m.cancel(oid):
             ph = R.PHASE_CN.get(m.phase, m.phase)
             return {"ok": False, "err": f"{ph}阶段不接受撤单" if m.phase != "CONTINUOUS" else "撤单失败"}
@@ -419,6 +486,21 @@ class SimEngine:
     def save(self) -> None:
         if self.state_file is None:
             return
+        from .holders import HolderBase
+        holder_state: dict[str, dict[str, Any]] = {}
+        for s, m in self.markets.items():
+            hs: dict[str, Any] = {}
+            for a in m.agents:
+                if isinstance(a, HolderBase):
+                    item: dict[str, Any] = {
+                        "old": a.acct.h(s).old,
+                        "sold_log": list(a.sold_log),
+                    }
+                    if getattr(a, "plan", None) is not None:
+                        item["plan"] = dict(a.plan)
+                    hs[a.aid] = item
+            if hs:
+                holder_state[s] = hs
         data = {
             "version": 2, "day_index": self.day_index, "date": self.date,
             "user": {"cash": self.user.cash, "realized": self.user.realized_pnl, "fees": self.user.fees_paid,
@@ -427,8 +509,10 @@ class SimEngine:
                                   for s, h in self.user.holdings.items() if h.total > 0}},
             "fills": self.user_fills[-500:],
             "stocks": {s: {"prev_close": m.prev_close, "fv": m.fv, "belief": m.belief,
+                           "vol_z": m.vol_z, "S_slow": m.S_slow,
                            "sim_history": [b for b in m.history if b.get("sim")][-400:]}
                        for s, m in self.markets.items()},
+            "holders_state": holder_state,
             "indices": {i["symbol"]: {"prev_close": i["prev_close"],
                                       "sim_history": [b for b in i["history"] if b.get("sim")][-400:]}
                         for i in self.index_state},
@@ -459,6 +543,7 @@ class SimEngine:
     def _apply_saved(self, d: dict) -> None:
         self.day_index = int(d.get("day_index", 0)) + 1
         self.date = _next_weekday(_dt.date.fromisoformat(d.get("date", self.date))).isoformat()
+        self._saved_holders = d.get("holders_state", {})
         u = d.get("user", {})
         self.user.cash = float(u.get("cash", self.user.cash))
         self.user.realized_pnl = float(u.get("realized", 0.0))
@@ -476,6 +561,10 @@ class SimEngine:
             m.prev_close = int(st["prev_close"])
             m.fv = float(st.get("fv", m.fv))
             m.belief = float(st.get("belief", m.belief))
+            if "vol_z" in st:
+                m.vol_z = float(st["vol_z"])
+            if "S_slow" in st:
+                m.S_slow = float(st["S_slow"])
             m.history = [b for b in m.history if not b.get("sim")] + st.get("sim_history", [])
             m.dn, m.up = R.price_limits(m.prev_close, m.spec.board)
         for i in self.index_state:
@@ -503,3 +592,156 @@ class SimEngine:
         if case["owner"] == "U":
             self.user_events.append({"type": "regulation", **case})
         self.emit({"type": "regulation", "case": case})
+
+    # ---------------------------------------------------------- role & workbench actions
+    def select_role(self, role_id: str, tier: int = 0, custom_cash: Optional[float] = None,
+                    quick_deploy: bool = False) -> dict[str, Any]:
+        return self.role_mgr.select_role(role_id, tier, custom_cash, quick_deploy)
+
+    def deriv_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        d = self.derivatives
+        rm = self.role_mgr
+        if action == "future":
+            if not rm.has_tool("index_futures"):
+                return {"ok": False, "err": "当前身份/资金档位未解锁股指期货，请在身份大厅升级资金规模或切换角色"}
+            r = d.trade_future(str(payload.get("code", "IF")), str(payload.get("side", "SELL")), int(payload.get("qty", 1)))
+        elif action == "option":
+            if not rm.has_tool("options"):
+                return {"ok": False, "err": "当前身份/资金档位未解锁期权工具，请升级资金档位或切换私募/做市角色"}
+            r = d.trade_option(
+                str(payload.get("underlying", "sh000300")),
+                str(payload.get("kind", "PUT")),
+                float(payload.get("strike_ratio", 0.95)),
+                int(payload.get("qty", 1)),
+                int(payload.get("days", 20)),
+            )
+        elif action == "margin_borrow":
+            if not rm.has_tool("margin_short"):
+                return {"ok": False, "err": "当前身份/资金档位未解锁融资融券，请升级资金档位或切换角色"}
+            r = d.borrow_margin(float(payload.get("amount", 0)))
+        elif action == "margin_repay":
+            r = d.repay_margin(float(payload.get("amount", 0)))
+        elif action == "short_sell":
+            if not rm.has_tool("margin_short"):
+                return {"ok": False, "err": "当前身份/资金档位未解锁融券做空，请升级资金档位或切换角色"}
+            r = d.short_sell(str(payload.get("symbol", "")), int(payload.get("qty", 100)))
+        elif action == "cover_short":
+            r = d.cover_short(str(payload.get("symbol", "")), int(payload.get("qty", 100)))
+        elif action == "sleeve":
+            sl = str(payload.get("sleeve", "repo"))
+            amt = float(payload.get("amount", 0))
+            need_tool = "cb_sleeve" if sl == "cb" else "repo_bond"
+            if amt > 0 and not rm.has_tool(need_tool):
+                return {"ok": False, "err": f"当前身份/资金档位未解锁 {sl} 配置通道"}
+            r = d.allocate_sleeve(sl, amt)
+        elif action == "block_trade":
+            if not rm.has_tool("block_trade"):
+                return {"ok": False, "err": "大宗交易通道需较高资金体量（≥1亿或主力/公募高档位）解锁"}
+            r = d.block_trade(str(payload.get("symbol", "")), str(payload.get("side", "BUY")), int(payload.get("qty", 0)))
+        elif action == "lend":
+            if int(payload.get("qty", 0)) > 0 and not rm.has_tool("sec_lending"):
+                return {"ok": False, "err": "当前身份/资金档位未解锁转融通出借"}
+            r = d.lend_shares(str(payload.get("symbol", "")), int(payload.get("qty", 0)))
+        elif action == "etf_rebalance":
+            r = d.rebalance_etf_basket(payload.get("code"), float(payload.get("target_invest", 0.95)))
+        elif action == "etf_pcf":
+            d.pcf_cash_sub = bool(payload.get("enabled", True))
+            r = {"ok": True, "pcf_cash_sub": d.pcf_cash_sub}
+        elif action == "etf_select":
+            code = str(payload.get("code", "ETF_HS300"))
+            from .derivatives import ETF_BASKETS
+            if code not in ETF_BASKETS:
+                return {"ok": False, "err": "未知 ETF 篮子"}
+            d.active_etf = code
+            r = {"ok": True, "code": code}
+        elif action == "fund_style":
+            st = str(payload.get("style", "equity"))
+            rm.public_fund_style = "mixed" if st == "mixed" else "equity"
+            r = {"ok": True, "style": rm.public_fund_style}
+        else:
+            return {"ok": False, "err": f"未知衍生品操作: {action}"}
+        if r.get("ok"):
+            rm._used_deriv = True
+        return r
+
+    def funding_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if action == "borrow_peizi":
+            if not self.role_mgr.has_tool("peizi_bridge"):
+                return {"ok": False, "err": "仅主力/游资角色支持申请场外配资与过桥资金"}
+            return self.funding.borrow_peizi(
+                float(payload.get("amount", 0)),
+                str(payload.get("kind", "peizi")),
+                int(payload.get("days", 15)),
+            )
+        if action == "repay_debt":
+            lid = payload.get("lid")
+            return self.funding.repay_debt(float(payload.get("amount", 0)), int(lid) if lid is not None else None)
+        return {"ok": False, "err": f"未知资金压力操作: {action}"}
+
+    def quant_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        qs = self.quant_sys
+        if action == "preset":
+            return qs.create_from_preset(str(payload.get("key", "anti_spoof_micro")), bool(payload.get("auto_start", True)))
+        if action == "toggle":
+            return qs.toggle(str(payload.get("sid", "")), payload.get("run"))
+        if action == "update":
+            return qs.update_params(str(payload.get("sid", "")), dict(payload.get("params", {})))
+        if action == "lock_stock":
+            return qs.lock_stock(
+                str(payload.get("symbol", "")),
+                str(payload.get("mode", "MANUAL_BAN")),
+                str(payload.get("reason", "人工锁定")),
+                int(payload.get("days", 3)),
+            )
+        if action == "unlock_stock":
+            return qs.unlock_stock(str(payload.get("symbol", "")))
+        if action == "kill":
+            return qs.kill(payload.get("sid"), bool(payload.get("flatten", False)))
+        return {"ok": False, "err": f"未知量化操作: {action}"}
+
+    def mm_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        mm = self.role_mgr.mm_desk
+        if action == "toggle_auto":
+            mm.auto_quote = not mm.auto_quote if "enabled" not in payload else bool(payload["enabled"])
+            return {"ok": True, "auto_quote": mm.auto_quote}
+        if action == "set_spread":
+            mm.half_spread_bps = max(5.0, min(100.0, float(payload.get("bps", 18.0))))
+            return {"ok": True, "half_spread_bps": mm.half_spread_bps}
+        if action == "toggle_symbol":
+            sym = R.normalize_symbol(str(payload.get("symbol", "")))
+            if sym in mm.symbols:
+                if len(mm.symbols) > 1:
+                    mm.symbols.remove(sym)
+            elif sym in self.markets:
+                mm.symbols.append(sym)
+            return {"ok": True, "symbols": list(mm.symbols)}
+        if action == "hedge_futures":
+            net_cny = sum(
+                self.user.h(s).total * (self.markets[s].last_or_prev() / 100.0) * self.markets[s].fx_rate
+                for s in mm.symbols if s in self.markets
+            )
+            if net_cny < 200_000:
+                return {"ok": False, "err": "当前做市多头净头寸较小，无需股指对冲"}
+            from .derivatives import FUTURE_SPECS
+            c_val = self.derivatives.future_price("IF") * FUTURE_SPECS["IF"]["mult"]
+            lots = max(1, int(round(net_cny / max(1.0, c_val))))
+            return self.derivatives.trade_future("IF", "SELL", lots)
+        return {"ok": False, "err": f"未知做市操作: {action}"}
+
+    def guide_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        rm = self.role_mgr
+        if action == "toggle":
+            rm.guide_enabled = not rm.guide_enabled if "enabled" not in payload else bool(payload["enabled"])
+            return {"ok": True, "enabled": rm.guide_enabled}
+        if action == "dismiss_tip":
+            tid = str(payload.get("id", ""))
+            if tid:
+                rm.dismissed_tips.add(tid)
+            return {"ok": True}
+        if action == "complete_quest":
+            qid = str(payload.get("id", ""))
+            if qid:
+                rm.manual_done_quests.add(qid)
+            return {"ok": True}
+        return {"ok": False, "err": f"未知引导操作: {action}"}
+

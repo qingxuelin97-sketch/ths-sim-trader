@@ -1,16 +1,21 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode, MutableRefObject } from 'react'
 import { api, openSocket, OPEN_STATUS } from './api'
-import type { Account, FillRec, Frame, ListRow, Minute, MinutePoint, OrderRec, Quote, Regulation, Status, Tick, UserEvent } from './types'
+import { syncChartTheme, type ColorPalette, type ThemeName } from './components/charts/canvas'
+import type {
+  Account, FillRec, Frame, ListRow, Minute, MinutePoint, OrderRec, Quote, Regulation, Status, Tick, UserEvent, Workbench,
+} from './types'
 
 export type ToastKind = 'buy' | 'sell' | 'ok' | 'info' | 'warn' | 'error'
 export interface Toast { id: number; kind: ToastKind; title: string; text?: string }
+export type RightTab = 'trade' | 'role' | 'deriv' | 'funding' | 'guide'
 
 export interface Sim {
   status: Status | null
   rows: ListRow[]
   rowMap: Map<string, ListRow>
   account: Account | null
+  workbench: Workbench | null
   conn: boolean
   sym: string
   quote: Quote | null
@@ -22,9 +27,21 @@ export interface Sim {
   watch: string[]
   toasts: Toast[]
   navOrder: MutableRefObject<string[]>
+  theme: ThemeName
+  palette: ColorPalette
+  rightTab: RightTab
+  draftPrice: number | null
+  draftSide: 'BUY' | 'SELL'
+  roleHallOpen: boolean
   setSym: (s: string) => void
+  setTheme: (t: ThemeName) => void
+  setPalette: (p: ColorPalette) => void
+  setRightTab: (t: RightTab) => void
+  setDraftOrder: (price: number | null, side?: 'BUY' | 'SELL') => void
+  setRoleHallOpen: (open: boolean) => void
   ctl: (action: string, value?: number | boolean) => Promise<void>
   refreshTrading: () => void
+  refreshWorkbench: () => void
   toast: (kind: ToastKind, title: string, text?: string) => void
   dismiss: (id: number) => void
   toggleWatch: (s: string) => void
@@ -38,8 +55,10 @@ export function useSim(): Sim {
   return v
 }
 
-const LS_WATCH = 'sim.watch.v2'
-const LS_SYM = 'sim.sym.v2'
+const LS_WATCH = 'sim.watch.v3'
+const LS_SYM = 'sim.sym.v3'
+const LS_THEME = 'sim.theme.v3'
+const LS_PALETTE = 'sim.palette.v3'
 
 function loadWatch(): string[] | null {
   try {
@@ -52,8 +71,9 @@ export function SimProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<Status | null>(null)
   const [rows, setRows] = useState<ListRow[]>([])
   const [account, setAccount] = useState<Account | null>(null)
+  const [workbench, setWorkbench] = useState<Workbench | null>(null)
   const [conn, setConn] = useState(false)
-  const [sym, setSymState] = useState<string>(() => localStorage.getItem(LS_SYM) || '')
+  const [sym, setSymState] = useState<string>(() => localStorage.getItem(LS_SYM) || 'sh600519')
   const [quote, setQuote] = useState<Quote | null>(null)
   const [ticks, setTicks] = useState<Tick[]>([])
   const [minute, setMinute] = useState<Minute | null>(null)
@@ -62,6 +82,12 @@ export function SimProvider({ children }: { children: ReactNode }) {
   const [reg, setReg] = useState<Regulation | null>(null)
   const [watch, setWatch] = useState<string[]>(() => loadWatch() ?? [])
   const [toasts, setToasts] = useState<Toast[]>([])
+  const [theme, setThemeState] = useState<ThemeName>(() => (localStorage.getItem(LS_THEME) === 'ivory' ? 'ivory' : 'obsidian'))
+  const [palette, setPaletteState] = useState<ColorPalette>(() => (localStorage.getItem(LS_PALETTE) === 'us' ? 'us' : 'cn'))
+  const [rightTab, setRightTab] = useState<RightTab>('trade')
+  const [draftPrice, setDraftPrice] = useState<number | null>(null)
+  const [draftSide, setDraftSide] = useState<'BUY' | 'SELL'>('BUY')
+  const [roleHallOpen, setRoleHallOpen] = useState(false)
 
   const sock = useRef<ReturnType<typeof openSocket> | null>(null)
   const symRef = useRef(sym)
@@ -71,16 +97,30 @@ export function SimProvider({ children }: { children: ReactNode }) {
   const orderState = useRef<Map<number, string>>(new Map())
   const navOrder = useRef<string[]>([])
 
+  // Apply theme & palette attributes to <html> and repaint canvas charts immediately
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    document.documentElement.dataset.palette = palette
+    const meta = document.querySelector('meta[name="theme-color"]')
+    if (meta) meta.setAttribute('content', theme === 'ivory' ? '#f3f2ee' : '#0b0e14')
+    localStorage.setItem(LS_THEME, theme)
+    localStorage.setItem(LS_PALETTE, palette)
+    syncChartTheme()
+  }, [theme, palette])
+
   const toast = useCallback((kind: ToastKind, title: string, text?: string) => {
     const id = Date.now() + Math.random()
     setToasts((t) => [...t.slice(-3), { id, kind, title, text }])
-    window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === 'error' || kind === 'warn' ? 8000 : 5000)
+    window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === 'error' || kind === 'warn' ? 7500 : 4500)
   }, [])
   const dismiss = useCallback((id: number) => setToasts((t) => t.filter((x) => x.id !== id)), [])
 
+  const refreshWorkbench = useCallback(() => {
+    api.workbench(symRef.current || undefined).then(setWorkbench).catch(() => {})
+  }, [])
+
   const refreshTrading = useCallback(() => {
     Promise.all([api.orders(), api.fills()]).then(([o, f]) => {
-      // announce orders that turned into 废单 (rejected by the exchange after acceptance)
       const prev = orderState.current
       const first = prev.size === 0
       for (const r of o) {
@@ -92,41 +132,41 @@ export function SimProvider({ children }: { children: ReactNode }) {
       }
       setOrders(o)
       setFills(f)
-    }).catch(() => { /* offline */ })
+    }).catch(() => {})
     api.account().then(setAccount).catch(() => {})
-  }, [toast])
+    refreshWorkbench()
+  }, [toast, refreshWorkbench])
 
   const handleEvents = useCallback((events: UserEvent[]) => {
     const keyOf = (e: any) => (e.type === 'fill' ? `f-${e.oid}-${e.date}-${e.time}-${e.qty}-${e.price}` : e.type === 'regulation' ? `r-${e.id}-${e.date}` : `${e.type}-${JSON.stringify(e)}`)
     if (seen.current === null) {
-      // first frame after load: remember history, do not replay it
       seen.current = new Set(events.map(keyOf))
       return
     }
-    let fills = false
+    let hasFill = false
     for (const e of events as any[]) {
       const k = keyOf(e)
       if (seen.current.has(k)) continue
       seen.current.add(k)
       if (e.type === 'fill') {
-        fills = true
+        hasFill = true
         const buy = e.side === '买入'
-        toast(buy ? 'buy' : 'sell', `成交回报 · ${e.side}${e.name}`, `${e.qty}股 @ ${Number(e.price).toFixed(2)}，成交金额 ${Number(e.amount).toFixed(2)} 元`)
+        toast(buy ? 'buy' : 'sell', `成交回报 · ${e.side} ${e.name}`, `${e.qty}股 @ ${Number(e.price).toFixed(2)}`)
       } else if (e.type === 'regulation') {
         toast('warn', `监管提示 · ${e.name} ${e.kind}`, `${e.detail}${e.measure ? `。措施：${e.measure}` : ''}`)
         api.regulation().then(setReg).catch(() => {})
       }
     }
-    if (fills) refreshTrading()
+    if (hasFill) refreshTrading()
   }, [toast, refreshTrading])
 
   const loadSymbol = useCallback((s: string) => {
     api.book(s).then((q) => { if (q.symbol === symRef.current) setQuote(q) }).catch(() => {})
     api.ticks(s, 150).then((t) => { if (s === symRef.current) setTicks(t) }).catch(() => {})
     api.minute(s).then((m) => { if (m.symbol === symRef.current) setMinute(m) }).catch(() => {})
+    api.workbench(s).then(setWorkbench).catch(() => {})
   }, [])
 
-  // bootstrap + websocket
   useEffect(() => {
     api.stocks().then((r) => {
       setRows(r)
@@ -140,17 +180,17 @@ export function SimProvider({ children }: { children: ReactNode }) {
       setRows(m.list)
       setAccount(m.account)
       if (m.status.date !== dateRef.current) {
-        // a new simulated trading day: reload intraday series
         const fresh = dateRef.current !== ''
         dateRef.current = m.status.date
         if (fresh && symRef.current) {
           setMinute(null)
           setTicks([])
           loadSymbol(symRef.current)
+          refreshTrading()
         }
       }
       if (m.quote && m.quote.symbol === symRef.current) {
-        setQuote((prev) => (prev && prev.symbol === m.quote.symbol ? { ...m.quote, bid_queue: prev.bid_queue, ask_queue: prev.ask_queue } : m.quote))
+        setQuote((prev) => (prev && prev.symbol === m.quote.symbol ? { ...prev, ...m.quote } : m.quote))
         setTicks((prev) => mergeTicks(m.ticks, prev))
         setMinute((prev) => mergeMinute(prev, m.minute_tail, m.quote))
       }
@@ -159,22 +199,20 @@ export function SimProvider({ children }: { children: ReactNode }) {
     return () => sock.current?.close()
   }, [])
 
-  // symbol change
   useEffect(() => {
     if (!sym) return
     localStorage.setItem(LS_SYM, sym)
     sock.current?.sub(sym)
+    setDraftPrice(null)
     setQuote((q) => (q && q.symbol === sym ? q : null))
     setTicks([])
     setMinute((m) => (m && m.symbol === sym ? m : null))
     loadSymbol(sym)
   }, [sym, loadSymbol])
 
-  // slower data
   useEffect(() => {
-    const a = window.setInterval(refreshTrading, 2000)
+    const a = window.setInterval(refreshTrading, 2500)
     const b = window.setInterval(() => api.regulation().then(setReg).catch(() => {}), 5000)
-    // full minute series now and then (the socket only carries the tail)
     const c = window.setInterval(() => {
       const s = symRef.current
       if (s) api.minute(s).then((m) => { if (m.symbol === symRef.current) setMinute(m) }).catch(() => {})
@@ -182,36 +220,48 @@ export function SimProvider({ children }: { children: ReactNode }) {
     return () => { clearInterval(a); clearInterval(b); clearInterval(c) }
   }, [refreshTrading])
 
-  // 自选股: default to the whole pool the first time, then persist user edits
   const watchInit = useRef(loadWatch() !== null)
   useEffect(() => {
     if (!rows.length) return
     if (!watchInit.current) {
       watchInit.current = true
-      setWatch(rows.map((r) => r.symbol))
+      setWatch(['sh600519', 'sz300750', 'sh688981', 'bj920799', 'usNVDA', 'usAAPL', 'usTSLA', 'sz002024'].filter((s) => rows.some((r) => r.symbol === s)))
       return
     }
     localStorage.setItem(LS_WATCH, JSON.stringify(watch))
   }, [watch, rows.length])
 
   const setSym = useCallback((s: string) => setSymState(s), [])
+  const setTheme = useCallback((t: ThemeName) => setThemeState(t), [])
+  const setPalette = useCallback((p: ColorPalette) => setPaletteState(p), [])
+  const setDraftOrder = useCallback((price: number | null, side?: 'BUY' | 'SELL') => {
+    setDraftPrice(price)
+    if (side) setDraftSide(side)
+    setRightTab('trade')
+  }, [])
   const toggleWatch = useCallback((s: string) => setWatch((w) => (w.includes(s) ? w.filter((x) => x !== s) : [...w, s])), [])
   const ctl = useCallback(async (action: string, value?: number | boolean) => {
     try {
       const st = await api.control(action, value)
       setStatus(st)
+      if (action === 'next_day' || action === 'run_to_close' || action === 'reset_account') {
+        refreshTrading()
+        if (symRef.current) loadSymbol(symRef.current)
+      }
     } catch (e: any) {
       toast('error', '操作失败', e?.message ?? String(e))
     }
-  }, [toast])
+  }, [toast, refreshTrading, loadSymbol])
 
   const rowMap = useMemo(() => new Map(rows.map((r) => [r.symbol, r])), [rows])
   const q = quote && quote.symbol === sym ? quote : null
   const mn = minute && minute.symbol === sym ? minute : null
 
   const value: Sim = {
-    status, rows, rowMap, account, conn, sym, quote: q, ticks, minute: mn, orders, fills, reg, watch, toasts, navOrder,
-    setSym, ctl, refreshTrading, toast, dismiss, toggleWatch,
+    status, rows, rowMap, account, workbench, conn, sym, quote: q, ticks, minute: mn, orders, fills, reg, watch, toasts, navOrder,
+    theme, palette, rightTab, draftPrice, draftSide, roleHallOpen,
+    setSym, setTheme, setPalette, setRightTab, setDraftOrder, setRoleHallOpen,
+    ctl, refreshTrading, refreshWorkbench, toast, dismiss, toggleWatch,
   }
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>
 }

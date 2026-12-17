@@ -70,7 +70,21 @@ def _is_institution(name: str, typ: str) -> bool:
     return any(w in name for w in INSTITUTION_WORDS)
 
 
-def classify(spec) -> list[dict]:
+def _ref_date(spec, as_of: Optional[str] = None) -> _dt.date:
+    if as_of:
+        try:
+            return _dt.date.fromisoformat(as_of[:10])
+        except ValueError:
+            pass
+    if getattr(spec, "history", None):
+        try:
+            return _dt.date.fromisoformat(spec.history[-1]["date"][:10])
+        except (ValueError, KeyError, TypeError):
+            pass
+    return _dt.date.today()
+
+
+def classify(spec, as_of: Optional[str] = None) -> list[dict]:
     """Holder records from the F10 snapshot → list of {name, kind, pct, state, controller, pre_ipo}.
 
     kind: 'insider' (≥5% or the controlling holder), 'free' (non-institution <5%), 'inst'.
@@ -80,9 +94,10 @@ def classify(spec) -> list[dict]:
     ctrl = (h.get("controller") or "")
     ctrl_state = any(w in ctrl for w in ("国有资产", "国资委", "人民政府", "财政"))
     listed = h.get("listing_date")
+    ref_d = _ref_date(spec, as_of)
     young = False
     try:
-        young = (_dt.date.today() - _dt.date.fromisoformat(listed)).days < 10 * 365 if listed else False
+        young = (ref_d - _dt.date.fromisoformat(listed)).days < 10 * 365 if listed else False
     except ValueError:
         young = False
     out = []
@@ -114,12 +129,12 @@ def classify(spec) -> list[dict]:
     return out
 
 
-def dividend_ok(spec) -> bool:
+def dividend_ok(spec, as_of: Optional[str] = None) -> bool:
     """分红达标 proxy: a cash dividend (派) appears among the dividend plans of the last 3 years."""
     divs = (spec.holders or {}).get("dividends") or []
     if not divs:
         return True
-    cutoff = (_dt.date.today() - _dt.timedelta(days=3 * 365)).isoformat()
+    cutoff = (_ref_date(spec, as_of) - _dt.timedelta(days=3 * 365)).isoformat()
     return any("派" in (d.get("plan") or "") for d in divs if (d.get("date") or "") >= cutoff)
 
 
@@ -201,7 +216,7 @@ class InsiderHolder(HolderBase):
         ipo = h.get("ipo_price")
         if ipo and self.info.get("pre_ipo") and closes and min(closes) < float(ipo):
             return "破发"
-        if not dividend_ok(m.spec):
+        if not dividend_ok(m.spec, getattr(m, "date", None)):
             return "分红不达标"
         return None
 

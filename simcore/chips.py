@@ -16,20 +16,49 @@ import bisect
 from typing import Optional, Sequence
 
 
-def forward_adjust(bars: Sequence[dict], board: str) -> list[dict]:
-    """前复权：检测超出涨跌幅限制的隔夜跳空（除权除息、送转），把之前的价格按比例调整。"""
+import re
+
+
+def _parse_div_map(dividends: Optional[Sequence[dict]]) -> dict[str, float]:
+    """Extract ex-date -> cash dividend per share (RMB) from F10 dividend plans like '10派30.88元'."""
+    out: dict[str, float] = {}
+    if not dividends:
+        return out
+    pat = re.compile(r"(\d+(?:\.\d+)?)股?派(\d+(?:\.\d+)?)")
+    for d in dividends:
+        dt = d.get("date")
+        plan = d.get("plan") or ""
+        if not dt or "派" not in plan:
+            continue
+        m = pat.search(plan)
+        if m:
+            base = float(m.group(1))
+            amt = float(m.group(2))
+            if base > 0 and amt > 0:
+                out[dt[:10]] = out.get(dt[:10], 0.0) + amt / base
+    return out
+
+
+def forward_adjust(bars: Sequence[dict], board: str, dividends: Optional[Sequence[dict]] = None) -> list[dict]:
+    """前复权：检测超出涨跌幅限制的隔夜跳空（送转/大额除权）以及常规现金分红除息，把之前的价格按比例调整。"""
     if not bars:
         return []
-    lim = {"STAR": 0.2, "CHINEXT": 0.2, "BSE": 0.3}.get(board, 0.1)
+    lim = {"STAR": 0.2, "CHINEXT": 0.2, "BSE": 0.3, "US": 0.5}.get(board, 0.1)
+    div_map = _parse_div_map(dividends)
     adj = [dict(b) for b in bars]
     f = 1.0                      # cumulative factor applied to bars before the current one
     res: list[dict] = [dict(adj[-1])]
     for i in range(len(adj) - 1, 0, -1):
         prev, cur = adj[i - 1], adj[i]
         pc = prev["close"] * f
-        # 低开幅度超过跌停 2 个百分点以上：只能是除权（送转、大比例分红）
+        # 1) 低开幅度超过跌停 2 个百分点以上：送转或大比例除权
         if pc > 0 and cur["open"] > 0 and cur["open"] / pc - 1.0 < -(lim + 0.02):
             f *= cur["open"] / pc
+        # 2) 常规现金分红除息日（当跳空本身未超过跌停检测阈值时按分红比例调整）
+        elif pc > 0 and cur.get("date") in div_map:
+            div_ps = div_map[cur["date"]]
+            if 0 < div_ps < pc * 0.5:
+                f *= (pc - div_ps) / pc
         b = dict(prev)
         for k in ("open", "high", "low", "close"):
             b[k] = prev[k] * f
@@ -119,9 +148,9 @@ class ChipDist:
 
 
 def build(bars: Sequence[dict], float_shares: float, board: str, n_bins: int = 160,
-          last_n: Optional[int] = None) -> ChipDist:
+          last_n: Optional[int] = None, dividends: Optional[Sequence[dict]] = None) -> ChipDist:
     """Run the turnover-decay algorithm over daily bars (oldest → newest)."""
-    adj = forward_adjust(bars, board)
+    adj = forward_adjust(bars, board, dividends=dividends)
     if last_n:
         adj = adj[-last_n:]
     adj = [b for b in adj if b.get("high") and b.get("low")]

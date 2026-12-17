@@ -84,7 +84,7 @@ def create_app(engine: Optional[SimEngine] = None, run_loop: bool = True) -> Fas
         for ws, sub in list(clients.items()):
             try:
                 sym = sub.get("symbol") or next(iter(e.markets))
-                msg = {"type": "frame", "status": st, "quote": V.quote(e, sym, 10), "ticks": V.ticks(e, sym, 30),
+                msg = {"type": "frame", "status": st, "quote": V.book_l2(e, sym), "ticks": V.ticks(e, sym, 40),
                        "minute_tail": V.minute(e, sym)["points"][-3:], "account": V.account(e),
                        "list": V.stock_list(e), "events": list(e.user_events)[-10:]}
                 await ws.send_text(json.dumps(msg, ensure_ascii=False))
@@ -215,6 +215,47 @@ def create_app(engine: Optional[SimEngine] = None, run_loop: bool = True) -> Fas
         else:
             raise HTTPException(400, "未知操作")
         return V.status(state["eng"])
+
+    # ------------------------------------------------------------- workbench (roles/deriv/funding/quant/guide)
+    @app.get("/api/workbench")
+    async def api_workbench(symbol: Optional[str] = None) -> dict:
+        sym = sym_or_404(symbol) if symbol else None
+        return V.workbench(eng(), sym)
+
+    @app.post("/api/role/select")
+    async def api_role_select(body: dict[str, Any]) -> JSONResponse:
+        r = eng().select_role(
+            str(body.get("role_id", "main_force")),
+            int(body.get("tier", 0)),
+            body.get("custom_cash"),
+            bool(body.get("quick_deploy", False)),
+        )
+        return JSONResponse(r, status_code=200 if r.get("ok") else 400)
+
+    @app.post("/api/deriv/action")
+    async def api_deriv_action(body: dict[str, Any]) -> JSONResponse:
+        r = eng().deriv_action(str(body.get("action", "")), body)
+        return JSONResponse(r, status_code=200 if r.get("ok") else 400)
+
+    @app.post("/api/funding/action")
+    async def api_funding_action(body: dict[str, Any]) -> JSONResponse:
+        r = eng().funding_action(str(body.get("action", "")), body)
+        return JSONResponse(r, status_code=200 if r.get("ok") else 400)
+
+    @app.post("/api/quant/action")
+    async def api_quant_action(body: dict[str, Any]) -> JSONResponse:
+        r = eng().quant_action(str(body.get("action", "")), body)
+        return JSONResponse(r, status_code=200 if r.get("ok") else 400)
+
+    @app.post("/api/mm/action")
+    async def api_mm_action(body: dict[str, Any]) -> JSONResponse:
+        r = eng().mm_action(str(body.get("action", "")), body)
+        return JSONResponse(r, status_code=200 if r.get("ok") else 400)
+
+    @app.post("/api/guide/action")
+    async def api_guide_action(body: dict[str, Any]) -> JSONResponse:
+        r = eng().guide_action(str(body.get("action", "")), body)
+        return JSONResponse(r, status_code=200 if r.get("ok") else 400)
 
     # ------------------------------------------------------------- websocket
     @app.websocket("/ws")
