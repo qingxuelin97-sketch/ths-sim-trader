@@ -180,11 +180,13 @@ export function searchStocks<T extends { symbol: string; code: string; name: str
   const scored: [number, T][] = []
   for (const r of rows) {
     const py = pinyinAbbr(r.name).toLowerCase()
+    const code = r.code.toLowerCase()
+    const sym = r.symbol.toLowerCase()
     let s = -1
-    if (r.code.startsWith(k)) s = 0
+    if (code.startsWith(k)) s = 0
     else if (py.startsWith(k)) s = 1
     else if (r.name.toLowerCase().includes(k)) s = 2
-    else if (r.code.includes(k) || r.symbol.includes(k)) s = 3
+    else if (code.includes(k) || sym.includes(k)) s = 3
     else if (py.includes(k)) s = 4
     if (s >= 0) scored.push([s, r])
   }

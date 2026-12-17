@@ -307,10 +307,10 @@ export function TradeView({ onOpenSearch }: { onOpenSearch: () => void }) {
                   <div className="field-lbl" style={{ marginBottom: 6 }}><b>实时逐笔成交</b></div>
                   <div style={{ maxHeight: 240, overflowY: 'auto' }}>
                     {ticks.slice(0, 24).map((t, i) => (
-                      <div key={i} style={{ display: 'grid', gridTemplateColumns: '56px 1fr 48px 14px', fontSize: 11.5, padding: '2px 0' }} className="num">
+                      <div key={i} style={{ display: 'grid', gridTemplateColumns: '62px 1fr 52px 14px', gap: 6, fontSize: 11.5, padding: '2px 0' }} className="num">
                         <span className="muted">{t.time}</span>
                         <span className={cls(t.price, quote?.prev_close)}>{fmt.p(t.price)}</span>
-                        <span style={{ textAlign: 'right' }}>{t.vol}</span>
+                        <span style={{ textAlign: 'right' }}>{fmt.big(t.vol, 1)}</span>
                         <span style={{ textAlign: 'right', fontWeight: 700 }} className={t.dir === 'B' ? 'up' : t.dir === 'S' ? 'down' : 'flat'}>{t.dir}</span>
                       </div>
                     ))}
