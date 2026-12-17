@@ -94,6 +94,14 @@ class SimEngine:
         self.funding = FundingPressureSystem(self)
         self.quant_sys = QuantStrategySystem(self)
         self.role_mgr = RoleManager(self)
+        sr = getattr(self, "_saved_role", None)
+        if isinstance(sr, dict) and sr.get("role_id"):
+            from .roles import ROLES
+            rid = str(sr["role_id"])
+            if rid in ROLES:
+                self.role_mgr.role_id = rid
+                self.role_mgr.tier_index = int(sr.get("tier", 0))
+                self.role_mgr.public_fund_style = str(sr.get("public_fund_style", "equity"))
         self.funding.configure_for_role(self.role_mgr.role_id, self.user_initial)
         self._start_day(first=True)
 
@@ -521,6 +529,8 @@ class SimEngine:
                           "cases": [c for c in self.regulator.cases if c["owner"] == "U"][-200:],
                           "announcements": self.regulator.announcements[-100:],
                           "dev_hist": self.regulator.dev_hist},
+            "role": {"role_id": self.role_mgr.role_id, "tier": self.role_mgr.tier_index,
+                     "public_fund_style": self.role_mgr.public_fund_style},
         }
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -544,6 +554,7 @@ class SimEngine:
         self.day_index = int(d.get("day_index", 0)) + 1
         self.date = _next_weekday(_dt.date.fromisoformat(d.get("date", self.date))).isoformat()
         self._saved_holders = d.get("holders_state", {})
+        self._saved_role = d.get("role")
         u = d.get("user", {})
         self.user.cash = float(u.get("cash", self.user.cash))
         self.user.realized_pnl = float(u.get("realized", 0.0))

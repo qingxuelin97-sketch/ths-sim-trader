@@ -383,27 +383,42 @@ class RoleManager:
         # Optional quick-deploy starter basket for Public Fund / ETF so compliance starts green
         if quick_deploy and role_id in ("public_fund", "etf_manager"):
             if role_id == "etf_manager":
-                self._seed_basket_holdings("ETF_HS300", 0.94)
+                self._seed_basket_holdings("ETF_HS300", 0.94, max_single=0.25)
             else:
-                self._seed_basket_holdings("ETF_HS300", 0.84)
+                self._seed_basket_holdings("ETF_HS300", 0.84, max_single=0.092)
                 # Put 8% into repo for liquidity buffer
                 self.eng.derivatives.allocate_sleeve("repo", cap * 0.08)
 
         return {"ok": True, "role_id": role_id, "tier": ti, "capital": cap}
 
-    def _seed_basket_holdings(self, etf_code: str, invest_ratio: float) -> None:
+    def _seed_basket_holdings(self, etf_code: str, invest_ratio: float, max_single: float = 0.25) -> None:
         from .derivatives import ETF_BASKETS
         b = ETF_BASKETS.get(etf_code)
         if not b:
             return
         u = self.eng.user
-        budget = u.cash * invest_ratio
-        for s, w in b["weights"].items():
+        total_cap = u.cash
+        # Re-normalize weights so no stock exceeds max_single * total_cap
+        raw = {s: min(w * invest_ratio, max_single) for s, w in b["weights"].items() if s in self.eng.markets}
+        rem = max(0.0, invest_ratio - sum(raw.values()))
+        if rem > 1e-4:
+            # Spread remaining budget across roomier basket stocks
+            for _ in range(3):
+                room = {s: max(0.0, max_single - v) for s, v in raw.items()}
+                tot_room = sum(room.values())
+                if tot_room <= 1e-6 or rem <= 1e-6:
+                    break
+                take = min(rem, tot_room)
+                for s, rm in room.items():
+                    if rm > 0:
+                        raw[s] += take * (rm / tot_room)
+                rem -= take
+        for s, frac in raw.items():
             m = self.eng.markets.get(s)
             if not m:
                 continue
             px_cny = (m.last_or_prev() / 100.0) * m.fx_rate
-            raw_q = (budget * w) / max(0.01, px_cny)
+            raw_q = (total_cap * frac) / max(0.01, px_cny)
             q = int(raw_q) if m.is_us else int(raw_q // 100) * 100
             if q <= 0:
                 continue

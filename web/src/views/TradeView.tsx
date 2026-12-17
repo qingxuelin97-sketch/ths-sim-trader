@@ -423,9 +423,9 @@ export function TradeView({ onOpenSearch }: { onOpenSearch: () => void }) {
 
           {otype === 'LIMIT' && (
             <div className="field-row">
-              <div className="field-lbl">
-                <span>委托价格 ({isUS ? 'USD $' : 'CNY ¥'})</span>
-                <span className="num muted">
+              <div className="field-lbl" style={{ gap: 8, whiteSpace: 'nowrap' }}>
+                <span>委托价 ({isUS ? 'USD' : 'CNY'})</span>
+                <span className="num muted" style={{ fontSize: 11.5 }}>
                   <button className="down" onClick={() => quote && setPrice(quote.dn_limit.toFixed(2))}>跌停 {fmt.p(quote?.dn_limit)}</button>
                   {' / '}
                   <button className="up" onClick={() => quote && setPrice(quote.up_limit.toFixed(2))}>涨停 {fmt.p(quote?.up_limit)}</button>

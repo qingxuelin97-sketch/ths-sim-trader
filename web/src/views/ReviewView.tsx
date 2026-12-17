@@ -123,10 +123,11 @@ export function ReviewView() {
             {g.quests.map((q) => (
               <div key={q.id} className="chk-item" style={{ borderLeftColor: q.done ? 'var(--ok)' : 'var(--border-strong)' }}>
                 <div className="chk-top">
-                  <span style={{ textDecoration: q.done ? 'line-through' : 'none', opacity: q.done ? 0.65 : 1 }}>
-                    {q.done ? '✓ ' : '○ '}{q.title}
+                  <span style={{ opacity: q.done ? 0.78 : 1 }}>
+                    <b style={{ color: q.done ? 'var(--ok)' : 'var(--text-muted)', marginRight: 6 }}>{q.done ? '✓' : '○'}</b>
+                    {q.title}
                   </span>
-                  <span className="badge muted">{q.stage.split('·')[0]}</span>
+                  <span className={`badge ${q.done ? 'ok' : 'muted'}`}>{q.done ? '已完成' : q.stage.split('·')[0]}</span>
                 </div>
               </div>
             ))}
