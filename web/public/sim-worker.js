@@ -128,10 +128,12 @@ def init_engine(saved_json=None):
         try:
             _STATE_PATH.write_text(saved_json, encoding="utf-8")
             _eng = SimEngine(state_file=_STATE_PATH, load_state=True)
+            _eng.jump_to_open(4.0)
             return True
         except Exception:
             pass
     _eng = SimEngine(state_file=_STATE_PATH, load_state=False)
+    _eng.jump_to_open(4.0)
     return True
 
 def export_state():
@@ -232,6 +234,9 @@ def handle_rpc(method, args_json):
                 _eng.speed = max(0.25, min(60.0, float(val or 1.0)))
             elif act == "next_day":
                 _eng.next_day()
+                _eng.jump_to_open(4.0)
+            elif act == "jump_open":
+                _eng.jump_to_open(4.0)
             elif act == "run_to_close":
                 _eng.run_until(R.DAY_END)
             elif act == "auto_next_day":
@@ -239,6 +244,7 @@ def handle_rpc(method, args_json):
             elif act == "reset_account":
                 _eng.reset()
                 _eng = SimEngine(state_file=_STATE_PATH, load_state=False)
+                _eng.jump_to_open(4.0)
             else:
                 raise ValueError("未知操作")
             res = V.status(_eng)

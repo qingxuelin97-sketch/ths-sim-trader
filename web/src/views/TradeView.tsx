@@ -242,7 +242,36 @@ export function TradeView({ onOpenSearch }: { onOpenSearch: () => void }) {
           </div>
 
           <div style={{ padding: '14px 16px' }}>
-            {infoSub === 'book' && (
+            {infoSub === 'book' && quote?.auction && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div className="alert-box info" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                  <span>
+                    <b>集合竞价阶段（真实交易所口径）：</b>仅揭示虚拟参考价、预计匹配量与未匹配剩余量，不展示未撮合的交叉盘口。
+                  </span>
+                  <button className="btn-sm primary" onClick={() => api.control('jump_open').then(() => refreshTrading())}>
+                    跳过竞价 → 09:30 开盘
+                  </button>
+                </div>
+                <div className="kpi-grid cols-3">
+                  <div className="kpi">
+                    <span className="k">虚拟撮合参考价</span>
+                    <span className={`v num ${cls(quote.auction.price, quote.prev_close)}`}>{ccy}{fmt.p(quote.auction.price ?? quote.price)}</span>
+                  </div>
+                  <div className="kpi">
+                    <span className="k">预计匹配成交量</span>
+                    <span className="v num">{fmt.int(quote.auction.vol)} {isUS ? '股' : '手'}</span>
+                  </div>
+                  <div className="kpi">
+                    <span className="k">未匹配剩余量</span>
+                    <span className={`v num ${sgn(quote.auction.imbalance)}`}>
+                      {quote.auction.imbalance > 0 ? `买方余 ${fmt.int(quote.auction.imbalance)}` : quote.auction.imbalance < 0 ? `卖方余 ${fmt.int(-quote.auction.imbalance)}` : '买卖均衡'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {infoSub === 'book' && !quote?.auction && (
               <div className="l2-split">
                 <div>
                   <div className="field-lbl" style={{ marginBottom: 6 }}>
@@ -275,7 +304,7 @@ export function TradeView({ onOpenSearch }: { onOpenSearch: () => void }) {
                 </div>
 
                 <div style={{ borderLeft: '1px solid var(--border)', paddingLeft: 12 }}>
-                  <div className="field-lbl" style={{ marginBottom: 6 }}><b>最新逐笔成交</b></div>
+                  <div className="field-lbl" style={{ marginBottom: 6 }}><b>实时逐笔成交</b></div>
                   <div style={{ maxHeight: 240, overflowY: 'auto' }}>
                     {ticks.slice(0, 24).map((t, i) => (
                       <div key={i} style={{ display: 'grid', gridTemplateColumns: '56px 1fr 48px 14px', fontSize: 11.5, padding: '2px 0' }} className="num">
@@ -285,7 +314,7 @@ export function TradeView({ onOpenSearch }: { onOpenSearch: () => void }) {
                         <span style={{ textAlign: 'right', fontWeight: 700 }} className={t.dir === 'B' ? 'up' : t.dir === 'S' ? 'down' : 'flat'}>{t.dir}</span>
                       </div>
                     ))}
-                    {ticks.length === 0 && <div className="muted" style={{ padding: 12 }}>暂无逐笔</div>}
+                    {ticks.length === 0 && <div className="muted" style={{ padding: 12 }}>等待连续竞价成交…</div>}
                   </div>
                 </div>
               </div>

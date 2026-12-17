@@ -44,10 +44,6 @@ def _vol_ratio(m: StockMarket) -> float:
 
 def quote(eng: SimEngine, sym: str, levels: int = 5) -> dict[str, Any]:
     m = eng.markets[sym]
-    bids = m.book.depth(BUY, levels)
-    asks = m.book.depth(SELL, levels)
-    sb = sum(q for _, q, _ in m.book.depth(BUY, 5))
-    sa = sum(q for _, q, _ in m.book.depth(SELL, 5))
     last = m.last_or_prev()
     pc = m.prev_close
     ind_p, ind_v, ind_imb = m.auction_indicative
@@ -59,6 +55,34 @@ def quote(eng: SimEngine, sym: str, levels: int = 5) -> dict[str, Any]:
     fs = m.spec.float_shares
     div = 1 if m.is_us else 100
     radar = eng.regulator.deviation_radar(m)
+
+    if auction:
+        # 真实交易所集合竞价揭示规则：只揭示虚拟参考价与匹配量(买一/卖一)及未匹配剩余量(买二或卖二)，绝不揭示交叉盘口(买1>卖1)
+        bids_out: list[dict[str, Any]] = []
+        asks_out: list[dict[str, Any]] = []
+        if ind_p is not None and ind_v > 0:
+            v_match = max(1, ind_v // div)
+            bids_out.append({"price": _p(ind_p), "vol": v_match, "n": 1})
+            asks_out.append({"price": _p(ind_p), "vol": v_match, "n": 1})
+            if ind_imb > 0:
+                bids_out.append({"price": _p(ind_p), "vol": max(1, ind_imb // div), "n": 1})
+            elif ind_imb < 0:
+                asks_out.append({"price": _p(ind_p), "vol": max(1, (-ind_imb) // div), "n": 1})
+            weibi = round(ind_imb / max(1, ind_v + abs(ind_imb)) * 100.0, 2)
+            weicha = ind_imb // div
+        else:
+            weibi = 0.0
+            weicha = 0
+    else:
+        bids = m.book.depth(BUY, levels)
+        asks = m.book.depth(SELL, levels)
+        sb = sum(q for _, q, _ in m.book.depth(BUY, 5))
+        sa = sum(q for _, q, _ in m.book.depth(SELL, 5))
+        bids_out = [{"price": _p(p), "vol": max(1, q // div) if q else 0, "n": n} for p, q, n in bids]
+        asks_out = [{"price": _p(p), "vol": max(1, q // div) if q else 0, "n": n} for p, q, n in asks]
+        weibi = round((sb - sa) / (sb + sa) * 100, 2) if sb + sa else 0.0
+        weicha = (sb - sa) // div
+
     return {
         "symbol": sym, "code": m.spec.code, "name": m.spec.name, "board": m.spec.board,
         "board_cn": R.BOARD_CN[m.spec.board], "exchange": m.spec.exchange, "sector": m.spec.sector,
@@ -70,9 +94,9 @@ def quote(eng: SimEngine, sym: str, levels: int = 5) -> dict[str, Any]:
         "turnover": round(m.volume / fs * 100, 3) if fs else 0.0, "vol_ratio": _vol_ratio(m),
         "amplitude": round(((m.high or pc) - (m.low or pc)) / pc * 100, 2),
         "outer": m.outer // div, "inner": m.inner // div, "last_qty": last_q // div,
-        "weibi": round((sb - sa) / (sb + sa) * 100, 2) if sb + sa else 0.0, "weicha": (sb - sa) // div,
-        "bids": [{"price": _p(p), "vol": max(1, q // div) if q else 0, "n": n} for p, q, n in bids],
-        "asks": [{"price": _p(p), "vol": max(1, q // div) if q else 0, "n": n} for p, q, n in asks],
+        "weibi": weibi, "weicha": weicha,
+        "bids": bids_out,
+        "asks": asks_out,
         "float_cap": round(fs * last / 100.0, 0), "float_shares": fs,
         "phase": m.phase, "phase_cn": R.PHASE_CN.get(m.phase, m.phase), "time": R.clock_str(m.t),
         "suspended": m.suspended, "sealed_up": m.sealed_up(), "sealed_dn": m.sealed_dn(),
@@ -93,9 +117,14 @@ def stock_list(eng: SimEngine) -> list[dict[str, Any]]:
                                        "exchange", "currency", "fx_rate", "t0",
                                        "sector", "amplitude", "suspended", "sealed_up", "sealed_dn")})
         out[-1]["surv_level"] = q["surveillance"]["level"]
-        b, a = m.book.best_bid(), m.book.best_ask()
-        out[-1]["bid1"] = _p(b)
-        out[-1]["ask1"] = _p(a)
+        if q["auction"]:
+            px_a = q["auction"]["price"] or q["price"]
+            out[-1]["bid1"] = px_a
+            out[-1]["ask1"] = px_a
+        else:
+            b, a = m.book.best_bid(), m.book.best_ask()
+            out[-1]["bid1"] = _p(b)
+            out[-1]["ask1"] = _p(a)
         r5 = m.ret_over(300.0)
         out[-1]["speed5"] = round(r5 * 100, 2)
     return out
@@ -105,6 +134,10 @@ def book_l2(eng: SimEngine, sym: str) -> dict[str, Any]:
     """十档 + 买一/卖一委托队列 (Level-2 style)."""
     m = eng.markets[sym]
     q = quote(eng, sym, 10)
+    if q["auction"]:
+        q["bid_queue"] = []
+        q["ask_queue"] = []
+        return q
     div = 1 if m.is_us else 100
     queues = {}
     for side, key in ((BUY, "bid_queue"), (SELL, "ask_queue")):

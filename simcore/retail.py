@@ -118,7 +118,7 @@ class RetailPopulation(Agent):
             }[t]
             if rng.random() < hold_p:
                 val = rng.lognormvariate(math.log(50_000.0 * g * scale), 1.0)
-                sh = max(lot, round_lots(board, val / P))
+                sh = max(lot, round_lots(board, val / (P * m.fx_rate)))
                 self.old[i] = sh
                 if t in (T_SHORT, T_SCALP, T_SEAL_RUN):
                     c = P * math.exp(rng.gauss(0.0, 0.55 * sig))
@@ -135,7 +135,7 @@ class RetailPopulation(Agent):
                 if rng.random() < MARGIN_SHARE[bool(m.spec.hot)] and t != T_HOLD:
                     lev = rng.uniform(1.3, 1.9)
                     self.margin[i] = 1
-                    self.debt[i] = (1.0 - 1.0 / lev) * c * sh
+                    self.debt[i] = (1.0 - 1.0 / lev) * c * m.fx_rate * sh
         self.mean_amt = 34_000.0 * g
         t_cont = R.T_1457 - R.T_0930
         self.base_rate = 2.0 * daily_amount_target / (0.75 * self.mean_amt * t_cont)
@@ -310,7 +310,7 @@ class RetailPopulation(Agent):
                     self._schedule(m, R.T_0930 + rng.expovariate(1.0 / (300.0 if kind == "nuclear" else 600.0)), i, kind)
         for i in range(self.n):
             if self.margin[i] and self.debt[i] > 0 and self.old[i] > 0:
-                if P * self.old[i] / self.debt[i] < MAINTENANCE_RATIO and rng.random() < 0.7:
+                if P * m.fx_rate * self.old[i] / self.debt[i] < MAINTENANCE_RATIO and rng.random() < 0.7:
                     self._schedule(m, R.T_0930 + rng.uniform(0, 600), i, "forced")
 
     def _schedule(self, m: "StockMarket", t: float, i: int, kind: str) -> None:

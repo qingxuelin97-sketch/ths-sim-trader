@@ -62,9 +62,9 @@ def _round_cents(x: Decimal) -> int:
 
 
 def price_limits(prev_close_c: int, board: str) -> tuple[int, int]:
-    """(跌停, 涨停) in cents; US equities have no daily price limit (wide protective envelope)."""
+    """(跌停, 涨停) in cents; US equities use a ±25% LULD protective band."""
     if board == "US":
-        return max(1, int(prev_close_c * 0.05)), max(prev_close_c + 1000, int(prev_close_c * 5.0))
+        return max(1, int(round(prev_close_c * 0.75))), max(prev_close_c + 100, int(round(prev_close_c * 1.25)))
     pc = Decimal(prev_close_c) / 100
     pct = Decimal(str(LIMIT_PCT[board]))
     up = _round_cents(pc * (1 + pct))

@@ -205,6 +205,9 @@ def create_app(engine: Optional[SimEngine] = None, run_loop: bool = True) -> Fas
             e.speed = max(0.25, min(60.0, float(req.value or 1.0)))
         elif a == "next_day":
             e.next_day()
+            e.jump_to_open(4.0)
+        elif a == "jump_open":
+            e.jump_to_open(4.0)
         elif a == "run_to_close":
             e.run_until(R.DAY_END)
         elif a == "auto_next_day":
@@ -212,6 +215,7 @@ def create_app(engine: Optional[SimEngine] = None, run_loop: bool = True) -> Fas
         elif a == "reset_account":
             e.reset()
             state["eng"] = SimEngine(load_state=False)
+            state["eng"].jump_to_open(4.0)
         else:
             raise HTTPException(400, "未知操作")
         return V.status(state["eng"])

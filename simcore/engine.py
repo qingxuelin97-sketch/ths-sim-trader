@@ -356,6 +356,32 @@ class SimEngine:
         while self.t < min(t_target, R.DAY_END) - 1e-9:
             self.step(min(30.0, t_target - self.t))
 
+    def jump_to_open(self, live_secs: float = 4.0) -> None:
+        """Fast-forward cleanly through 09:15-09:25 call auction and 09:25-09:30 pre-open into live continuous trading."""
+        if self.t >= R.T_0930 + live_secs:
+            return
+        # 1) Build realistic opening call auction in coarse 60s steps, then uncross cleanly at 09:25:00
+        while self.t < R.T_0925 - 1e-9:
+            h = min(60.0, R.T_0925 - self.t)
+            t_new = self.t + h
+            for m in self.markets.values():
+                m.step(h, 0.0)
+            self.t = t_new
+        # 2) Jump across dead PRE_OPEN (09:25-09:30) in one clean step to enter CONTINUOUS at 09:30:00
+        if self.t < R.T_0930 - 1e-9:
+            h = R.T_0930 - self.t
+            for m in self.markets.values():
+                m.step(h, 0.0)
+            self.t = R.T_0930
+            if self.user_preopen and R.phase(self.t) == "CONTINUOUS":
+                q, self.user_preopen = self.user_preopen, []
+                for sym, side, otype, price, qty, tmp_id in q:
+                    self.user_orders.pop(tmp_id, None)
+                    self.place_order(sym, side, otype, price, qty)
+        # 3) Run live_secs of real continuous trading so 10-level quotes, ticks, volume, and flow are immediately alive
+        if live_secs > 0:
+            self.run_until(R.T_0930 + live_secs)
+
     def tick_realtime(self, real_dt: float) -> None:
         if self.paused:
             return

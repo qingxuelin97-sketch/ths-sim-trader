@@ -131,3 +131,28 @@ def test_forward_adjust_handles_cash_dividend():
     adj = CH.forward_adjust(bars, "MAIN", dividends=divs)
     assert abs(adj[0]["close"] - 95.0) < 0.01
     assert abs(adj[1]["close"] - 95.5) < 0.01
+
+
+def test_call_auction_never_crosses_and_jump_to_open_live():
+    eng = SimEngine(seed=42, load_state=False, state_file=None,
+                    symbols=["sh600519", "bj920799", "usNVDA", "usAAPL"])
+    # During opening call auction, bid1 must NEVER exceed ask1 (exchange only discloses indicative price/vol)
+    eng.step(45.0)
+    for s in eng.markets:
+        q = V.book_l2(eng, s)
+        assert q["auction"] is not None
+        assert q["bid_queue"] == [] and q["ask_queue"] == []
+        if q["bids"] and q["asks"]:
+            assert q["bids"][0]["price"] <= q["asks"][0]["price"]
+    # Jump cleanly into 09:30 continuous trading: strict bid1 < ask1, live volume, no NVDA false margin crash
+    eng.jump_to_open(4.0)
+    assert R.phase(eng.t) == "CONTINUOUS"
+    for s in eng.markets:
+        q = V.book_l2(eng, s)
+        assert q["auction"] is None
+        assert len(q["bids"]) >= 3 and len(q["asks"]) >= 3
+        assert q["bids"][0]["price"] < q["asks"][0]["price"]
+        assert q["volume"] > 0
+    nvda = V.book_l2(eng, "usNVDA")
+    assert nvda["price"] > nvda["dn_limit"] * 1.05
+
