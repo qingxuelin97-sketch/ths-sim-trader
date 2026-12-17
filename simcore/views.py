@@ -188,7 +188,59 @@ def minute(eng: SimEngine, sym: str) -> dict[str, Any]:
             "points": pts}
 
 
+MINUTE_PERIODS = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "60m": 60}
+
+
+def _minute_kline(eng: SimEngine, sym: str, step: int, limit: int) -> list[dict[str, Any]]:
+    """Minute K lines from the simulated minute bars (past days: 1-minute closes; today: full OHLC)."""
+    m = eng.markets[sym]
+    out: list[dict[str, Any]] = []
+
+    def labels(k: int) -> str:
+        t = R.T_0930 + (k - 1) * 60 if k >= 1 else R.T_0930
+        return R.clock_str(min(t + 60 * step - 60, R.DAY_END))[:5]
+
+    def emit(date: str, pts: list[tuple[int, float, float, float, float, float, float]]) -> None:
+        cur = None
+        for k, o, h, l, c, v, a in pts:
+            g = 0 if k == 0 else (k - 1) // step
+            if cur is None or cur["_g"] != g:
+                if cur is not None:
+                    out.append(cur)
+                cur = {"_g": g, "date": f"{date} {labels(min(240, (g + 1) * step))}", "open": o, "high": h,
+                       "low": l, "close": c, "volume": v, "amount": a, "sim": True}
+            else:
+                cur["high"] = max(cur["high"], h)
+                cur["low"] = min(cur["low"], l)
+                cur["close"] = c
+                cur["volume"] += v
+                cur["amount"] += a
+        if cur is not None:
+            out.append(cur)
+    for day in list(m.minute_hist):
+        pts, prev = [], None
+        for p in day["points"]:
+            c = p["price"]
+            o = prev if prev is not None else c
+            pts.append((p["i"], o, max(o, c), min(o, c), c, p["vol"] * 100, p["amt"]))
+            prev = c
+        emit(day["date"], pts)
+    pts = []
+    for k, b in enumerate(m.bars):
+        if b is not None:
+            pts.append((k, b["o"] / 100, b["h"] / 100, b["l"] / 100, b["c"] / 100, b["v"], b["a"]))
+    emit(m.date, pts)
+    for b in out:
+        b.pop("_g", None)
+        for f in ("open", "high", "low", "close"):
+            b[f] = round(b[f], 2)
+        b["amount"] = round(b["amount"], 2)
+    return out[-limit:]
+
+
 def kline(eng: SimEngine, sym: str, limit: int = 300, period: str = "day") -> list[dict[str, Any]]:
+    if period in MINUTE_PERIODS:
+        return _minute_kline(eng, sym, MINUTE_PERIODS[period], limit)
     m = eng.markets[sym]
     bars = [dict(b) for b in m.history[-(limit if period == "day" else 100000):]]
     if m.open is not None and m.phase != "CLOSED" or (m.phase == "CLOSED" and m.open is not None and
@@ -197,7 +249,7 @@ def kline(eng: SimEngine, sym: str, limit: int = 300, period: str = "day") -> li
         bars.append({"date": m.date, "open": m.open / 100.0, "high": (m.high or c) / 100.0,
                      "low": (m.low or c) / 100.0, "close": c / 100.0, "volume": m.volume,
                      "amount": round(m.amount, 2), "sim": True, "live": True})
-    if period in ("week", "month"):
+    if period in ("week", "month", "quarter", "year"):
         bars = _agg_bars(bars, period)[-limit:]
     return bars
 
@@ -274,7 +326,14 @@ def _agg_bars(bars: list[dict[str, Any]], period: str) -> list[dict[str, Any]]:
     cur_key = None
     for b in bars:
         d = _dt.date.fromisoformat(b["date"])
-        k = (d.isocalendar()[0], d.isocalendar()[1]) if period == "week" else (d.year, d.month)
+        if period == "week":
+            k = (d.isocalendar()[0], d.isocalendar()[1])
+        elif period == "quarter":
+            k = (d.year, (d.month - 1) // 3)
+        elif period == "year":
+            k = (d.year, 0)
+        else:
+            k = (d.year, d.month)
         if k != cur_key:
             out.append(dict(b))
             cur_key = k
@@ -379,3 +438,186 @@ def news(eng: SimEngine, sym: Optional[str] = None) -> list[dict[str, Any]]:
 def workbench(eng: SimEngine, active_symbol: Optional[str] = None) -> dict[str, Any]:
     return eng.role_mgr.workbench_snapshot(active_symbol)
 
+
+
+# ---------------------------------------------------------------------------- whole market (v4)
+
+SORT_KEYS = {"pct", "price", "change", "volume", "amount", "turnover", "vol_ratio", "amplitude", "speed",
+             "float_cap", "total_cap", "code"}
+
+
+def _l1_row(eng: SimEngine, sym: str) -> dict[str, Any]:
+    m = eng.markets[sym]
+    row = next(r for r in stock_list_rows(eng, [sym]))
+    row.update({"industry": m.spec.sector, "float_cap": round(m.spec.float_shares * m.last_or_prev() / 100.0, 0),
+                "total_cap": None, "l1": True, "py": ""})
+    wm = eng.l0
+    if wm is not None and sym in wm.index:
+        i = wm.index[sym]
+        row["total_cap"] = round(float(wm.total_shares[i]) * m.last_or_prev() / 100.0, 0)
+        row["py"] = wm.py[i]
+        row["industry"] = wm.industries[int(wm.ind[i])]
+    return row
+
+
+def stock_list_rows(eng: SimEngine, syms: list[str]) -> list[dict[str, Any]]:
+    out = []
+    for sym in syms:
+        m = eng.markets.get(sym)
+        if m is None:
+            continue
+        q = quote(eng, sym, 1)
+        r = {k: q[k] for k in ("symbol", "code", "name", "price", "change", "pct", "volume", "amount",
+                               "turnover", "vol_ratio", "high", "low", "open", "prev_close", "board", "board_cn",
+                               "exchange", "currency", "fx_rate", "t0", "sector", "amplitude", "suspended",
+                               "sealed_up", "sealed_dn")}
+        r["surv_level"] = q["surveillance"]["level"]
+        if q["auction"]:
+            px = q["auction"]["price"] or q["price"]
+            r["bid1"] = r["ask1"] = px
+        else:
+            r["bid1"] = _p(m.book.best_bid())
+            r["ask1"] = _p(m.book.best_ask())
+        r["speed5"] = round(m.ret_over(300.0) * 100, 2)
+        out.append(r)
+    return out
+
+
+def _l0_rows(eng: SimEngine, idx: list[int], cols: dict[str, Any]) -> list[dict[str, Any]]:
+    wm = eng.l0
+    out = []
+    auction = eng.t < R.T_0930
+    for i in idx:
+        sym = wm.syms[i]
+        if sym in eng.markets:
+            out.append(_l1_row(eng, sym))
+            continue
+        pc = float(wm.pc[i])
+        last = float(wm.last[i])
+        traded = wm.opened
+        o, h, l = (None if (v != v) else round(float(v), 2) for v in (wm.open[i], wm.high[i], wm.low[i]))
+        sealed = int(wm.sealed[i])
+        board = wm.board[i]
+        bid1 = round(last, 2)
+        ask1 = None if sealed == 1 else round(last + 0.01, 2)
+        if sealed == -1:
+            bid1 = None
+            ask1 = round(last, 2)
+        out.append({
+            "symbol": sym, "code": wm.codes[i], "name": wm.names[i],
+            "price": round(last, 2), "change": round(last - pc, 2) if traded or auction else 0.0,
+            "pct": round((last / pc - 1.0) * 100, 2),
+            "volume": int(wm.vol[i] // 100), "amount": round(float(wm.amt[i]), 2),
+            "turnover": round(float(cols["turnover"][i]), 3), "vol_ratio": round(float(cols["vol_ratio"][i]), 2),
+            "high": h, "low": l, "open": o, "prev_close": round(pc, 2),
+            "board": board, "board_cn": R.BOARD_CN.get(board, board), "exchange": wm.exchange[i],
+            "currency": "CNY", "fx_rate": 1.0, "t0": False, "sector": wm.industries[int(wm.ind[i])],
+            "amplitude": round(float(cols["amplitude"][i]), 2), "suspended": False,
+            "sealed_up": sealed == 1, "sealed_dn": sealed == -1, "surv_level": 0,
+            "bid1": bid1, "ask1": ask1, "speed5": round(float(cols["speed"][i]), 2),
+            "industry": wm.industries[int(wm.ind[i])], "float_cap": round(float(cols["float_cap"][i]), 0),
+            "total_cap": round(float(cols["total_cap"][i]), 0), "l1": False, "py": wm.py[i],
+        })
+    return out
+
+
+def market_table(eng: SimEngine, board: str = "all", sort: str = "pct", desc: bool = True,
+                 offset: int = 0, limit: int = 100) -> dict[str, Any]:
+    """报价表：全市场（沪深京 A 股）任意板块、任意列排序、分页."""
+    import numpy as np
+    wm = eng.l0
+    sort = sort if sort in SORT_KEYS else "pct"
+    limit = max(1, min(500, int(limit)))
+    offset = max(0, int(offset))
+    extra: list[str] = []
+    if wm is None:
+        rows = stock_list(eng)
+        if board == "watch":
+            rows = [r for r in rows if r["symbol"] in eng.watchlist]
+        rows.sort(key=lambda r: (r.get(sort) or 0) if sort != "code" else r["code"], reverse=desc)
+        return {"total": len(rows), "offset": offset, "rows": rows[offset:offset + limit], "board": board,
+                "sort": sort, "desc": desc}
+    t = eng.t
+    mi = R.minute_index(t) if t >= R.T_0930 else 0
+    elapsed = max(0.0, (min(t, R.T_1500) - R.T_0930) / 60.0)
+    cols = wm.columns(mi, elapsed)
+    if board == "watch":
+        idx = np.array([wm.index[s] for s in eng.watchlist if s in wm.index], dtype=int)
+        extra = [s for s in eng.watchlist if s not in wm.index and s in eng.markets]
+    elif board == "hold":
+        held = [s for s, h in eng.user.holdings.items() if h.total > 0]
+        idx = np.array([wm.index[s] for s in held if s in wm.index], dtype=int)
+        extra = [s for s in held if s not in wm.index and s in eng.markets]
+    elif board == "us":
+        idx = np.array([], dtype=int)
+        extra = [s for s, m in eng.markets.items() if m.is_us]
+    else:
+        idx = np.where(wm.board_mask(board))[0]
+    if sort == "code":
+        key = np.array([int(wm.codes[i]) if wm.codes[i].isdigit() else 0 for i in idx])
+    else:
+        key = np.nan_to_num(np.asarray(cols[sort], dtype=float)[idx], nan=-1e18)
+        if board == "watch":
+            key = key  # watchlist keeps its own order unless a column is chosen explicitly
+    if board == "watch" and sort == "pct" and not desc:
+        order = idx
+    else:
+        o = np.argsort(key, kind="stable")
+        order = idx[o[::-1]] if desc else idx[o]
+    total = int(len(order)) + len(extra)
+    page = [int(i) for i in order[offset:offset + limit]]
+    rows = _l0_rows(eng, page, cols)
+    if extra and offset + limit > len(order):
+        rows += [_l1_row(eng, s) for s in extra][max(0, offset - len(order)):offset + limit - len(order)]
+    return {"total": total, "offset": offset, "rows": rows, "board": board, "sort": sort, "desc": desc}
+
+
+def search(eng: SimEngine, q: str, limit: int = 10) -> list[dict[str, Any]]:
+    """键盘精灵：代码 / 名称 / 拼音首字母."""
+    q = (q or "").strip()
+    if not q:
+        return []
+    qu = q.upper()
+    hits: list[tuple[int, str, str, str, str, str]] = []
+    wm = eng.l0
+    seen = set()
+    if wm is not None:
+        for i, sym in enumerate(wm.syms):
+            code, name, py = wm.codes[i], wm.names[i], wm.py[i]
+            if code == q:
+                r = 0
+            elif code.startswith(q):
+                r = 1
+            elif py.startswith(qu):
+                r = 2
+            elif q in name:
+                r = 3
+            elif qu in py:
+                r = 4
+            else:
+                continue
+            hits.append((r, code, sym, code, name, py))
+            seen.add(sym)
+    for sym, m in eng.markets.items():
+        if sym in seen:
+            continue
+        code, name = m.spec.code, m.spec.name
+        if code.upper().startswith(qu) or q in name or sym.upper().endswith(qu):
+            hits.append((1 if code.upper().startswith(qu) else 3, code, sym, code, name, ""))
+    hits.sort(key=lambda h: (h[0], h[1]))
+    out = []
+    for r, _, sym, code, name, py in hits[:limit]:
+        board = wm.board[wm.index[sym]] if (wm is not None and sym in wm.index) else eng.markets[sym].spec.board
+        out.append({"symbol": sym, "code": code, "name": name, "py": py, "board_cn": R.BOARD_CN.get(board, board)})
+    return out
+
+
+def breadth(eng: SimEngine) -> dict[str, Any]:
+    if eng.l0 is None:
+        rows = stock_list(eng)
+        up = sum(1 for r in rows if r["pct"] > 0)
+        dn = sum(1 for r in rows if r["pct"] < 0)
+        return {"up": up, "down": dn, "flat": len(rows) - up - dn, "limit_up": sum(r["sealed_up"] for r in rows),
+                "limit_down": sum(r["sealed_dn"] for r in rows), "amount": sum(r["amount"] for r in rows),
+                "total": len(rows)}
+    return eng.l0.breadth()

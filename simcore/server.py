@@ -35,6 +35,15 @@ class CancelAllReq(BaseModel):
     symbol: Optional[str] = None
 
 
+class SymReq(BaseModel):
+    symbol: str
+
+
+class WatchReq(BaseModel):
+    symbol: str
+    action: str = "add"            # add / remove
+
+
 class ControlReq(BaseModel):
     action: str                    # pause / resume / speed / next_day / auto_next_day / reset_account / run_to_close
     value: Optional[float] = None
@@ -57,8 +66,11 @@ def create_app(engine: Optional[SimEngine] = None, run_loop: bool = True) -> Fas
             s = R.normalize_symbol(sym)
         except ValueError as exc:
             raise HTTPException(400, str(exc))
-        if s not in eng().markets:
-            raise HTTPException(404, "该股票不在模拟股票池中")
+        e = eng()
+        if s not in e.markets:
+            # 全市场任意一只：切到完整撮合模拟（从全市场层当前状态接着走）
+            if e.ensure_l1(s) is None:
+                raise HTTPException(404, "该股票不在模拟股票池中")
         return s
 
     async def loop() -> None:
@@ -80,13 +92,16 @@ def create_app(engine: Optional[SimEngine] = None, run_loop: bool = True) -> Fas
     async def push_all() -> None:
         e = eng()
         st = V.status(e)
+        brd = V.breadth(e)
         dead = []
         for ws, sub in list(clients.items()):
             try:
                 sym = sub.get("symbol") or next(iter(e.markets))
+                if sym not in e.markets:
+                    e.ensure_l1(sym)
                 msg = {"type": "frame", "status": st, "quote": V.book_l2(e, sym), "ticks": V.ticks(e, sym, 40),
                        "minute_tail": V.minute(e, sym)["points"][-3:], "account": V.account(e),
-                       "list": V.stock_list(e), "events": list(e.user_events)[-10:]}
+                       "list": V.stock_list(e), "events": list(e.user_events)[-10:], "breadth": brd}
                 await ws.send_text(json.dumps(msg, ensure_ascii=False))
             except Exception:
                 dead.append(ws)
@@ -132,9 +147,36 @@ def create_app(engine: Optional[SimEngine] = None, run_loop: bool = True) -> Fas
 
     @app.get("/api/kline/{sym}")
     async def api_kline(sym: str, limit: int = 300, period: str = "day") -> list:
-        if period not in ("day", "week", "month"):
-            raise HTTPException(400, "period 只能是 day / week / month")
+        if period not in ("day", "week", "month", "quarter", "year", "1m", "5m", "15m", "30m", "60m"):
+            raise HTTPException(400, "period 只能是 1m/5m/15m/30m/60m/day/week/month/quarter/year")
         return V.kline(eng(), sym_or_404(sym), max(10, min(1000, limit)), period)
+
+    # ------------------------------------------------------------ whole market (v4)
+    @app.get("/api/market/table")
+    async def api_market_table(board: str = "all", sort: str = "pct", desc: int = 1, offset: int = 0,
+                               limit: int = 100) -> dict:
+        return V.market_table(eng(), board, sort, bool(desc), offset, limit)
+
+    @app.get("/api/search")
+    async def api_search(q: str = "", limit: int = 10) -> list:
+        return V.search(eng(), q, max(1, min(50, limit)))
+
+    @app.get("/api/breadth")
+    async def api_breadth() -> dict:
+        return V.breadth(eng())
+
+    @app.get("/api/watchlist")
+    async def api_watchlist() -> list:
+        return eng().watchlist
+
+    @app.post("/api/watchlist")
+    async def api_watchlist_edit(req: WatchReq) -> list:
+        s = sym_or_404(req.symbol) if req.action == "add" else R.normalize_symbol(req.symbol)
+        return eng().watch(s, req.action)
+
+    @app.post("/api/focus")
+    async def api_focus(req: SymReq) -> dict:
+        return V.book_l2(eng(), sym_or_404(req.symbol))
 
     @app.get("/api/minute5/{sym}")
     async def api_minute5(sym: str) -> dict:

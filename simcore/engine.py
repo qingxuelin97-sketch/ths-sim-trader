@@ -25,9 +25,20 @@ from .market import CLASS_CN, StockMarket
 from .quant_sys import QuantStrategySystem
 from .regulation import Regulator
 from .roles import RoleManager
-from .universe import INDICES, StockSpec, build_universe, load_index_history
+from .universe import INDICES, StockSpec, build_universe, load_index_history, make_spec
+
+try:                                     # whole-market layer needs numpy (also available in Pyodide)
+    import numpy as np
+    from .market_l0 import IndexBook, WholeMarket, load_universe
+except ImportError:                      # pragma: no cover - numpy missing: run the curated stocks only
+    np = None
+    IndexBook = WholeMarket = None
+
+    def load_universe(*_a, **_k):
+        return None
 
 STATE_FILE = Path(__file__).resolve().parent.parent / "data" / "v2_state.json"
+L0_STEP = 3.0                     # sim seconds between whole-market (L0) updates
 
 NEWS_POS = ["签订重大合同", "业绩预增公告", "获得政府补助", "新产品发布", "回购股份计划", "行业政策利好"]
 NEWS_NEG = ["股东减持计划", "业绩预亏公告", "收到监管问询函", "重要客户流失", "行业政策收紧", "诉讼风险提示"]
@@ -44,7 +55,13 @@ def _next_weekday(d: _dt.date) -> _dt.date:
 class SimEngine:
     def __init__(self, seed: int = 20261217, user_cash: float = 1_000_000.0,
                  state_file: Optional[Path] = STATE_FILE, load_state: bool = True,
-                 symbols: Optional[list[str]] = None) -> None:
+                 symbols: Optional[list[str]] = None, whole_market: bool = True,
+                 l1_extra_cap: int = 24) -> None:
+        from . import browser
+        if browser.in_browser():
+            # in the browser: a few stocks in full simulation, the rest of the market in the fast layer
+            symbols = symbols or browser.BROWSER_SEED
+            l1_extra_cap = min(l1_extra_cap, browser.BROWSER_L1_EXTRA)
         self.seed = seed
         self.rng = random.Random(seed)
         self.state_file = state_file
@@ -54,6 +71,25 @@ class SimEngine:
         if symbols:
             self.specs = [s for s in self.specs if s.symbol in symbols]
         self.sigma_market = 0.009
+        # 全市场层：沪深京全部 A 股（data/universe/universe.json，tools/fetch_universe.py 生成）
+        snap = load_universe() if (whole_market and WholeMarket is not None) else None
+        self.l0 = WholeMarket(snap, seed) if snap else None
+        self.idx_book = None
+        self._hs300 = (snap or {}).get("hs300") or []
+        self._np_rng = np.random.default_rng(seed + 7) if np is not None else None
+        if self.l0 is not None:
+            self.sigma_market = float(self.l0.market_sigma or self.sigma_market)
+        if self.l0 is not None:
+            # one market factor for everyone: curated stocks take the β estimated against it
+            for sp in self.specs:
+                i = self.l0.index.get(sp.symbol)
+                if i is not None:
+                    sp.beta = float(self.l0.beta_m[i])
+        self._seed_syms = {s.symbol for s in self.specs}
+        self.watchlist: list[str] = [s.symbol for s in self.specs]
+        self.l1_extra_cap = l1_extra_cap          # promoted stocks beyond the curated set
+        self._focus: dict[str, float] = {}
+        self._dormant: dict[str, StockMarket] = {}
         self.gap_frac_market = ev.OVERNIGHT_SD_FRAC
         self.market_z = 0.0             # market volatility regime (AR(1) log-vol)
         self.v_market = 1.0
@@ -64,7 +100,10 @@ class SimEngine:
         self.auto_next_day = True
         self.closed_wait = 0.0
         self.day_index = 0
-        last = max((s.history[-1]["date"] for s in self.specs if s.history), default="2026-12-16")
+        last = max([s.history[-1]["date"] for s in self.specs if s.history] +
+                   ([self.l0.trade_date] if self.l0 is not None and self.l0.trade_date else []),
+                   default="2026-12-16")
+        self.last_real_date = last
         self.date = _next_weekday(_dt.date.fromisoformat(last)).isoformat()
         self.t = 0.0
         self.user = Account("U", "U", user_cash)
@@ -88,6 +127,12 @@ class SimEngine:
             self.markets[spec.symbol] = m
         if saved:
             self._apply_saved(saved)
+        if self.l0 is not None:
+            for sym in self.markets:
+                i = self.l0.index.get(sym)
+                if i is not None:
+                    self.l0.l1[i] = True
+            self._load_l0_state()
         for m in self.markets.values():
             self._build_agents(m)
         self.derivatives = DerivativesDesk(self)
@@ -104,6 +149,9 @@ class SimEngine:
                 self.role_mgr.public_fund_style = str(sr.get("public_fund_style", "equity"))
         self.funding.configure_for_role(self.role_mgr.role_id, self.user_initial)
         self._start_day(first=True)
+        for s, h in list(self.user.holdings.items()):       # positions keep full simulation
+            if h.total > 0 and s not in self.markets and self.in_market(s):
+                self.ensure_l1(s)
 
     # ------------------------------------------------------------------ util
     def next_oid(self) -> int:
@@ -248,9 +296,19 @@ class SimEngine:
         overnight = self.rng.gauss(0.0, self.gap_frac_market * self.sigma_market * self.v_market)
         self.M = overnight
         self.regulator.new_day()
+        self._dormant.clear()
+        self._l0_t, self._l0_dM = 0.0, 0.0
+        if self.l0 is not None:
+            self._l0_dI = np.zeros(len(self.l0.industries))
+            self.l0.start_day(self.day_index, self.date, overnight, self.regime_shock)
+            if self.idx_book is None:
+                self.idx_book = IndexBook(self.l0, self._hs300)
+            else:
+                self.idx_book.roll()
         for idx in self.index_state:
             idx["idio"] = 0.0
             idx["last"] = idx["prev_close"] * math.exp(idx["beta"] * self.M)
+        self._update_indices()
         suspend = {a["symbol"] for a in self.regulator.announcements
                    if a.get("suspend") and a["day"] == self.day_index - 1}
         for m in self.markets.values():
@@ -273,6 +331,8 @@ class SimEngine:
             bench = self._bench_for(m.spec, day_bench)
             self.regulator.end_of_day(m, bench)
             m.end_day()
+        if self.l0 is not None:
+            self.l0.end_day()
         for idx in self.index_state:
             bar = {"date": self.date, "open": idx["prev_close"], "high": max(idx["prev_close"], idx["last"]),
                    "low": min(idx["prev_close"], idx["last"]), "close": idx["last"], "volume": 0, "amount": 0,
@@ -329,8 +389,17 @@ class SimEngine:
             self.M += dM
             for idx in self.index_state:
                 idx["idio"] += self.rng.gauss(0.0, 0.002 * math.sqrt(h / R.DAY_END))
-                idx["last"] = idx["prev_close"] * math.exp(idx["beta"] * self.M + idx["idio"])
             t_new = self.t + h
+            if self.l0 is not None:
+                # the whole-market layer moves in ~3-second steps (quote tables refresh every 2-3 s)
+                self._l0_dM += dM
+                self._l0_dI = self._l0_dI + self._industry_moves(k, prev_phase, h)
+                due = (int(t_new // L0_STEP) != int(self._l0_t // L0_STEP)
+                       or any(self._l0_t < x <= t_new for x in (R.T_0925, R.T_0930, R.T_1457, R.DAY_END)))
+                if due:
+                    self.l0.step(self._l0_t, t_new, self._l0_dM, self._l0_dI)
+                    self._l0_t, self._l0_dM = t_new, 0.0
+                    self._l0_dI = np.zeros(len(self.l0.industries))
             for m in self.markets.values():
                 plan = getattr(m, "news_plan", None)
                 while plan and plan[0][0] <= t_new:
@@ -340,6 +409,13 @@ class SimEngine:
                         self.emit({"type": "news", "symbol": m.sym, "title": title})
                 m.step(h, dM)
             self.t = t_new
+            if self.l0 is not None and self._l0_t == t_new:
+                for sym, m in self.markets.items():
+                    if sym in self.l0.index:
+                        self.l0.sync_from_l1(sym, m)
+                self._update_indices()
+            elif self.l0 is None:
+                self._update_indices()
             self.derivatives.step(h)
             self.quant_sys.step(h)
             self.role_mgr.step(h)
@@ -364,15 +440,26 @@ class SimEngine:
         while self.t < R.T_0925 - 1e-9:
             h = min(60.0, R.T_0925 - self.t)
             t_new = self.t + h
+            if self.l0 is not None:
+                self.l0.step(self.t, t_new, 0.0, np.zeros(len(self.l0.industries)))
+                self._l0_t = t_new
             for m in self.markets.values():
                 m.step(h, 0.0)
             self.t = t_new
         # 2) Jump across dead PRE_OPEN (09:25-09:30) in one clean step to enter CONTINUOUS at 09:30:00
         if self.t < R.T_0930 - 1e-9:
             h = R.T_0930 - self.t
+            if self.l0 is not None:
+                self.l0.step(self.t, R.T_0930, 0.0, np.zeros(len(self.l0.industries)))
+                self._l0_t = R.T_0930
             for m in self.markets.values():
                 m.step(h, 0.0)
             self.t = R.T_0930
+            if self.l0 is not None:
+                for sym, m in self.markets.items():
+                    if sym in self.l0.index:
+                        self.l0.sync_from_l1(sym, m)
+            self._update_indices()
             if self.user_preopen and R.phase(self.t) == "CONTINUOUS":
                 q, self.user_preopen = self.user_preopen, []
                 for sym, side, otype, price, qty, tmp_id in q:
@@ -392,7 +479,151 @@ class SimEngine:
                     self.closed_wait = 0.0
                     self.next_day()
             return
-        self.step(real_dt * self.speed)
+        speed = self.speed
+        if R.phase(self.t) in ("OPEN_AUCTION", "OPEN_AUCTION_NC", "PRE_OPEN") and not self._user_in_auction():
+            # 没有你的竞价委托时，9:15–9:30 快进（集合竞价照常撮合，只是不用干等 15 分钟）
+            speed = max(speed, 30.0)
+        self.step(real_dt * speed)
+
+    def _user_in_auction(self) -> bool:
+        if self.user_preopen:
+            return True
+        return any(o["status"] in ("已报", "部成") and o.get("date") == self.date
+                   for o in self.user_orders.values())
+
+    # ------------------------------------------------------- whole market (L0 ↔ L1)
+    def _industry_moves(self, k: Optional[int], phase: str, h: float):
+        n = len(self.l0.industries)
+        if k is None or phase not in ("CONTINUOUS", "CLOSE_AUCTION"):
+            return np.zeros(n)
+        var = (self.l0.ind_sigma * self.v_market) ** 2 * ev.INTRADAY_VAR_W[k] / 300.0 * h
+        return self._np_rng.standard_normal(n) * np.sqrt(var)
+
+    def _update_indices(self) -> None:
+        for idx in self.index_state:
+            r = self.idx_book.ratio(idx["symbol"]) if self.idx_book is not None else None
+            if r is not None:
+                idx["last"] = idx["prev_close"] * r
+            else:
+                idx["last"] = idx["prev_close"] * math.exp(idx["beta"] * self.M + idx.get("idio", 0.0))
+
+    def in_market(self, sym: str) -> bool:
+        return sym in self.markets or (self.l0 is not None and sym in self.l0.index)
+
+    def ensure_l1(self, sym: str) -> Optional[StockMarket]:
+        """Full order-book simulation for `sym` (promotes it from the whole-market layer)."""
+        m = self.markets.get(sym)
+        self._focus[sym] = time.monotonic()
+        if m is not None:
+            return m
+        if self.l0 is None or sym not in self.l0.index:
+            return None
+        st = self.l0.l1_init_state(sym)
+        m = self._dormant.pop(sym, None)
+        if m is not None and m.day_index == self.day_index:
+            m.adopt_l0(st, self.t)
+        else:
+            spec = make_spec(sym, self.l0)
+            if spec is None:
+                return None
+            m = StockMarket(spec, self, self.seed * 1000 + 100_000 + self.l0.index[sym])
+            last_real = spec.history[-1]["date"] if spec.history else ""
+            m.history = list(spec.history) + [b for b in self.l0.bar_history(sym) if b["date"] > last_real]
+            m.prev_close = st["prev_close"]
+            m.start_day(self.day_index, self.date, 0.0)
+            m.adopt_l0(st, self.t)
+            self._build_agents(m)
+            for a in m.agents:
+                a.on_day_start(m)
+            self._plan_day(m)
+            m.news_plan = [x for x in getattr(m, "news_plan", []) if x[0] > self.t]
+            for a in m.agents:
+                if hasattr(a, "on_promoted"):
+                    a.on_promoted(m)
+                p = getattr(a, "parent", None)
+                if isinstance(a, Institution) and p and p["start"] < self.t:
+                    dur = p["end"] - p["start"]          # an institution's programme starts from now
+                    p["start"], p["end"] = self.t, self.t + dur
+                    a.next_child = self.t
+            if m.phase == "CONTINUOUS":
+                for a in m.agents:              # market makers quote at once (no empty book on open)
+                    if not isinstance(a, UserAgent):
+                        a.step(m, 0.5)
+        self.markets[sym] = m
+        ua = next((a for a in m.agents if isinstance(a, UserAgent)), None)
+        if ua is not None:
+            self.user_agents[sym] = ua
+        self.l0.l1[self.l0.index[sym]] = True
+        self._evict()
+        return m
+
+    def _pinned(self, sym: str) -> bool:
+        if sym in self._seed_syms or self.l0 is None or sym not in self.l0.index:
+            return True
+        h = self.user.holdings.get(sym)
+        if h is not None and (h.total > 0 or h.frozen > 0):
+            return True
+        if any(o["symbol"] == sym and o["status"] in ("已报", "部成", "暂存") for o in self.user_orders.values()):
+            return True
+        return time.monotonic() - self._focus.get(sym, 0.0) < 5.0
+
+    def _evict(self) -> None:
+        extra = [s for s in self.markets if s not in self._seed_syms and self.l0 is not None and s in self.l0.index]
+        over = len(extra) - self.l1_extra_cap
+        if over <= 0:
+            return
+        cand = sorted((s for s in extra if not self._pinned(s)), key=lambda s: self._focus.get(s, 0.0))
+        for s in cand[:over]:
+            self.release_l1(s)
+
+    def release_l1(self, sym: str) -> None:
+        """Back to the whole-market layer; it continues from the last full-simulation state."""
+        if self.l0 is None or sym not in self.l0.index or sym in self._seed_syms:
+            return
+        m = self.markets.pop(sym, None)
+        if m is None:
+            return
+        self.user_agents.pop(sym, None)
+        self.l0.sync_from_l1(sym, m)
+        self.l0.copy_minutes_from_l1(sym, m)
+        for o in m.book.expire_all():
+            m._finish(o, "expired")
+        for o in m.cage_pending:
+            m._finish(o, "expired")
+        m.cage_pending = []
+        m.preopen_queue = []
+        self.l0.l1[self.l0.index[sym]] = False
+        self._dormant[sym] = m
+        while len(self._dormant) > 30:
+            self._dormant.pop(next(iter(self._dormant)))
+
+    def watch(self, sym: str, action: str) -> list[str]:
+        if action == "add" and sym not in self.watchlist and self.in_market(sym):
+            self.watchlist.append(sym)
+        elif action == "remove" and sym in self.watchlist:
+            self.watchlist.remove(sym)
+        return self.watchlist
+
+    def _l0_state_file(self) -> Optional[Path]:
+        return self.state_file.with_name("v4_l0_state.json") if self.state_file is not None else None
+
+    def _load_l0_state(self) -> None:
+        p = self._l0_state_file()
+        saved_date = getattr(self, "_saved_date", None)
+        if p is None or not saved_date or not p.exists():
+            return
+        try:
+            st = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if st.get("date") != saved_date:
+            return
+        self.l0.load_state(st)
+        for sym in self.markets:
+            i = self.l0.index.get(sym)
+            if i is not None:
+                self.l0.pc[i] = self.markets[sym].prev_close / 100.0
+        self.l0._limits()
 
     # ------------------------------------------------------------- user side
     def _on_user_event(self, kind: str, o: Order, qty: int, price: int) -> None:
@@ -434,7 +665,7 @@ class SimEngine:
             sym = R.normalize_symbol(symbol)
         except ValueError as e:
             return {"ok": False, "err": str(e)}
-        m = self.markets.get(sym)
+        m = self.markets.get(sym) or self.ensure_l1(sym)
         if m is None:
             return {"ok": False, "err": "该股票不在模拟股票池中"}
         sd = BUY if side.upper() in ("BUY", "B", "买入") else SELL
@@ -557,7 +788,17 @@ class SimEngine:
                           "dev_hist": self.regulator.dev_hist},
             "role": {"role_id": self.role_mgr.role_id, "tier": self.role_mgr.tier_index,
                      "public_fund_style": self.role_mgr.public_fund_style},
+            "watchlist": self.watchlist,
         }
+        if self.l0 is not None:
+            try:
+                p = self._l0_state_file()
+                tmp = p.with_suffix(".tmp")
+                tmp.write_text(json.dumps(self.l0.state(), ensure_ascii=False, separators=(",", ":")),
+                               encoding="utf-8")
+                tmp.replace(p)
+            except OSError:
+                pass
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.state_file.with_suffix(".tmp")
@@ -577,6 +818,13 @@ class SimEngine:
         return None
 
     def _apply_saved(self, d: dict) -> None:
+        if d.get("watchlist"):
+            self.watchlist = [s for s in d["watchlist"] if self.in_market(s) or s in self.markets]
+        if d.get("date", "") <= self.last_real_date:
+            # real data is newer than the saved simulation: keep the account, restart prices from real data
+            self._apply_account_only(d)
+            return
+        self._saved_date = d.get("date")
         self.day_index = int(d.get("day_index", 0)) + 1
         self.date = _next_weekday(_dt.date.fromisoformat(d.get("date", self.date))).isoformat()
         self._saved_holders = d.get("holders_state", {})
@@ -617,7 +865,30 @@ class SimEngine:
         self.regulator.announcements = rg.get("announcements", [])
         self.regulator.dev_hist = {k: list(v) for k, v in rg.get("dev_hist", {}).items()}
 
+    def _apply_account_only(self, d: dict) -> None:
+        self._saved_holders = {}
+        self._saved_role = d.get("role")
+        u = d.get("user", {})
+        self.user.cash = float(u.get("cash", self.user.cash))
+        self.user.realized_pnl = float(u.get("realized", 0.0))
+        self.user.fees_paid = float(u.get("fees", 0.0))
+        self.user_initial = float(u.get("initial", self.user_initial))
+        for s, h in u.get("holdings", {}).items():
+            x = self.user.h(s)
+            x.old = int(h["old"])
+            x.cost = float(h["cost"])
+        self.user_fills = d.get("fills", [])
+        rg = d.get("regulator", {})
+        self.regulator.ledger = {k: list(v) for k, v in rg.get("ledger", {}).items()}
+        self.regulator.cases = rg.get("cases", [])
+
     def reset(self) -> None:
+        p = self._l0_state_file()
+        if p is not None and p.exists():
+            try:
+                p.unlink()
+            except OSError:
+                pass
         if self.state_file and self.state_file.exists():
             try:
                 self.state_file.unlink()

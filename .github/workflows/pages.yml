@@ -1,9 +1,13 @@
-name: Deploy THS-Sim to GitHub Pages
+name: Deploy 模拟炒股 to GitHub Pages
+
+# Builds the light THS-style terminal plus the in-browser (Pyodide) engine and publishes ONLY the
+# built site to the gh-pages branch. Whole-market data (every SH/SZ/BJ A share, real daily K) is
+# refreshed from public quote APIs on each build; if that fails the committed snapshot is used.
 
 on:
   push:
     branches:
-      - feat/v2-market-sim-plan
+      - claude/v4-full-market
   workflow_dispatch:
 
 permissions:
@@ -32,22 +36,39 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Build static site + Python WASM bundle
+      - name: Python packages for the data tools
+        run: pip install numpy pypinyin
+
+      - name: Trading-day key (Beijing time)
+        id: day
+        run: echo "day=$(TZ=Asia/Shanghai date +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache daily K of the whole market (one fetch per day)
+        uses: actions/cache@v4
+        with:
+          path: data/universe/klines
+          key: klines-${{ steps.day.outputs.day }}
+
+      - name: Refresh whole-market data (all A shares, real daily K)
+        continue-on-error: true
+        timeout-minutes: 30
+        run: python tools/fetch_universe.py --workers 8
+
+      - name: Build site and static runtime data
         run: |
-          cd web && npm ci && VITE_STATIC_MODE=1 npm run build
+          cd web
+          npm ci
+          VITE_STATIC_MODE=1 npm run build
           cd ..
-          python3 tools/build_pages_bundle.py --out simcore/static/sim-bundle.json
+          python tools/build_pages_bundle.py --out simcore/static/sim-bundle.json --klines simcore/static/data/klines
           touch simcore/static/.nojekyll
 
-      - name: Publish to gh-pages branch
+      - name: Publish the built site only
         run: |
+          cd simcore/static
+          git init -q -b gh-pages
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          TMP=$(mktemp -d)
-          cp -r simcore/static/. "$TMP/"
-          git checkout --orphan gh-pages-tmp
-          git rm -rf . >/dev/null 2>&1 || true
-          cp -r "$TMP/." .
           git add -A
-          git commit -m "Deploy THS-Sim to GitHub Pages (${GITHUB_SHA::7})"
-          git push -f origin HEAD:gh-pages
+          git commit -qm "Deploy 模拟炒股 (${GITHUB_SHA::7})"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" HEAD:gh-pages

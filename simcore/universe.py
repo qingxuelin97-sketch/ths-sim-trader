@@ -102,6 +102,7 @@ class StockSpec:
     regime_z0: float = 0.0          # starting daily-vol regime (real last-20d range vs 120d)
     holders: dict = field(default_factory=dict)          # data/holders/<sym>.json (东方财富F10 snapshot)
     noise_frac: float = 0.0         # intraday mean-reverting sentiment s.d. / σ (from real 30-min variance ratio)
+    range_scale: float = 1.0        # fitted so simulated daily ranges match real ones (data/sim_calibration.json)
 
     @property
     def code(self) -> str:
@@ -119,20 +120,37 @@ class StockSpec:
         return price_limits(self.prev_close_c, self.board)
 
 
-def _load_history(sym: str) -> list[dict]:
-    p = DATA_DIR / "kline_cache" / f"{sym}_1d.json"
+def _bars_from_rows(rows: list[dict]) -> list[dict]:
+    out = []
+    for r in rows:
+        out.append({
+            "date": r["time"], "open": float(r["open"]), "high": float(r["high"]),
+            "low": float(r["low"]), "close": float(r["close"]),
+            "volume": int(r.get("volume_lots", 0)) * 100, "amount": float(r.get("turnover", 0.0)),
+        })
+    return out
+
+
+def _read_rows(p: Path) -> list[dict]:
     try:
         rows = json.loads(p.read_text(encoding="utf-8"))
-        out = []
-        for r in rows:
-            out.append({
-                "date": r["time"], "open": float(r["open"]), "high": float(r["high"]),
-                "low": float(r["low"]), "close": float(r["close"]),
-                "volume": int(r.get("volume_lots", 0)) * 100, "amount": float(r.get("turnover", 0.0)),
-            })
-        return out
+        return rows if isinstance(rows, list) else []
     except Exception:
         return []
+
+
+def _load_history(sym: str) -> list[dict]:
+    """Real daily bars: the curated cache (data/kline_cache) or the whole-market cache
+    (data/universe/klines, refreshed by tools/fetch_universe.py) — whichever is more recent."""
+    a = _read_rows(DATA_DIR / "kline_cache" / f"{sym}_1d.json")
+    b = _read_rows(DATA_DIR / "universe" / "klines" / f"{sym}.json")
+    if not b:
+        from . import browser
+        if browser.in_browser():
+            b = browser.remote_klines(sym)
+    if b and (not a or b[-1].get("time", "") > a[-1].get("time", "")):
+        return _bars_from_rows(b)
+    return _bars_from_rows(a)
 
 
 CALIB_WINDOW = 120      # trading days; same window as tools/real_targets.py
@@ -204,8 +222,18 @@ def _load_holders(sym: str) -> dict:
         return {}
 
 
+def _load_sim_calibration() -> dict:
+    """Per-stock scales fitted by tools/calib_range.py --fit (simulated vs real daily range)."""
+    p = DATA_DIR / "sim_calibration.json"
+    try:
+        return json.loads(p.read_text(encoding="utf-8")).get("range_scale", {})
+    except Exception:
+        return {}
+
+
 def build_universe() -> list[StockSpec]:
     specs = []
+    scales = _load_sim_calibration()
     for sym, name, sector, fs, style, beta, hot in SEED:
         hist = _load_history(sym)
         ex, board = classify(sym, name)
@@ -214,12 +242,49 @@ def build_universe() -> list[StockSpec]:
         if hold.get("float_a_shares"):
             fs = float(hold["float_a_shares"])          # real 流通A股 from F10 snapshot
         specs.append(StockSpec(sym, name, sector, ex, board, fs, style, beta, hot,
-                               int(round(pc * 100)), sigma, adv, hist, gap_frac, z0, hold, _noise_frac(sym)))
+                               int(round(pc * 100)), sigma, adv, hist, gap_frac, z0, hold, _noise_frac(sym),
+                               float(scales.get(sym, 1.0))))
     return specs
 
 
 def load_index_history(sym: str) -> list[dict]:
-    return _load_history(sym)
+    hist = _load_history(sym)
+    try:
+        fresh = json.loads((DATA_DIR / "universe" / "indices.json").read_text(encoding="utf-8")).get(sym) or []
+    except Exception:
+        fresh = []
+    if fresh and (not hist or fresh[-1]["time"] > hist[-1]["date"]):
+        return _bars_from_rows(fresh)
+    return hist
+
+
+STYLE_CAP = (5e10, 1e10)        # ASSUMPTION: 流通市值 ≥500 亿为大盘、≥100 亿为中盘，其余小盘
+
+
+def make_spec(sym: str, wm) -> Optional[StockSpec]:
+    """StockSpec for any A share of the whole market (data/universe), for full (L1) simulation.
+
+    Uses the stock's own real daily bars and, when a F10 snapshot exists, its holder structure;
+    β and the hot flag come from the whole-market regression in tools/fetch_universe.py."""
+    i = wm.index.get(sym)
+    if i is None:
+        return None
+    name = wm.names[i]
+    ex, board = classify(sym, name)
+    hist = _load_history(sym)
+    pc, sigma, adv, gap_frac, z0 = _calibrate(sym, hist, board)
+    if not hist:
+        pc, sigma, adv = float(wm.pc[i]), float(wm.sigma[i]), float(wm.adv[i])
+    fs = float(wm.float_shares[i])
+    hold = _load_holders(sym)
+    if hold.get("float_a_shares"):
+        fs = float(hold["float_a_shares"])
+    fcap = fs * pc
+    style = "large" if fcap >= STYLE_CAP[0] else ("mid" if fcap >= STYLE_CAP[1] else "small")
+    sector = wm.industries[int(wm.ind[i])] if wm.industries else "其他"
+    return StockSpec(sym, name, sector, ex, board, fs, style, float(wm.beta_m[i]) or 1.0, bool(wm.hot[i]),
+                     int(round(pc * 100)), sigma, adv, hist, gap_frac, z0, hold, _noise_frac(sym),
+                     float(_load_sim_calibration().get(sym, 1.0)))
 
 
 def find(specs: list[StockSpec], sym: str) -> Optional[StockSpec]:

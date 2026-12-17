@@ -265,6 +265,18 @@ class RetailPopulation(Agent):
         self._build_triggers(m)
         self._morning_queue(m)
 
+    def on_promoted(self, m: "StockMarket") -> None:
+        """Joined mid-session from the whole-market layer: what happened earlier today already happened.
+
+        Levels inside today's range so far count as already crossed, and morning actions scheduled
+        before now are dropped (they took place in the whole-market layer)."""
+        lo = m.low if m.low is not None else m.last_or_prev()
+        hi = m.high if m.high is not None else m.last_or_prev()
+        self.lo_seen = min(self.lo_seen, lo)
+        self.hi_seen = max(self.hi_seen, hi)
+        self.react = [x for x in self.react if x[0] > m.t]
+        heapq.heapify(self.react)
+
     def _build_triggers(self, m: "StockMarket") -> None:
         """Price levels at which holders act today (cents): stop-loss, break-even, take-profit."""
         P = m.prev_close / 100.0

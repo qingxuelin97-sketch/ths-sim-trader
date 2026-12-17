@@ -60,6 +60,8 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=5)
     ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--json", default="")
+    ap.add_argument("--fit", action="store_true",
+                    help="update data/sim_calibration.json: range_scale ← range_scale × (real/sim)^0.9")
     a = ap.parse_args()
     targets = json.loads((ROOT / "data" / "real_targets.json").read_text(encoding="utf-8"))
     syms = [s for s in a.stocks.split(",") if s] or list(targets["per_stock"])
@@ -118,6 +120,23 @@ def main() -> int:
         fails.append(f"body/range {body:.2f}")
     if a.json:
         Path(a.json).write_text(json.dumps({"results": res, "fails": fails}, ensure_ascii=False), encoding="utf-8")
+    if a.fit:
+        from simcore.universe import build_universe
+        cur = {s.symbol: s.range_scale for s in build_universe()}
+        p = ROOT / "data" / "sim_calibration.json"
+        old = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        scales = dict(old.get("range_scale", {}))
+        for r in res:
+            tg = targets["per_stock"][r["symbol"]]["daily"]
+            sm = daily_metrics(r["days"], LIMIT.get(r["board"], 0.1))
+            k = max(0.6, min(1.6, tg["range_mean"] / sm["range_mean"])) ** 0.9
+            scales[r["symbol"]] = round(cur.get(r["symbol"], 1.0) * k, 3)
+        p.write_text(json.dumps({
+            "note": "Per-stock intraday latent-volatility scale so that simulated mean daily range matches the "
+                    "real 120-day mean (data/real_targets.json). Fitted by tools/calib_range.py --fit.",
+            "fitted_at": time.strftime("%Y-%m-%d %H:%M:%S"), "days_per_stock": a.days, "seed": a.seed,
+            "range_scale": scales}, ensure_ascii=False, indent=1), encoding="utf-8")
+        print("wrote", p, scales)
     print("\nFAILS:" if fails else "\nALL BANDS PASS", *fails, sep="\n  ")
     return 1 if fails else 0
 

@@ -98,6 +98,8 @@ class StockMarket:
 
     # ------------------------------------------------------------------ state
     def _reset_day_state(self) -> None:
+        self.ev_left = 0.0
+        self.ev_end = 0.0
         self.t = 0.0
         self.phase = "OPEN_AUCTION"
         self.open: Optional[int] = None
@@ -777,6 +779,11 @@ class StockMarket:
             a = math.exp(-dt / ev.SENTIMENT_TAU_SEC)
             s_u = self.spec.noise_frac * ev.LATENT_VOL_FRACTION * self.sigma * self.v_day
             self.u = self.u * a + math.sqrt(max(0.0, 1.0 - a * a)) * s_u * self.rng.gauss(0.0, 1.0)
+        ev_left = getattr(self, "ev_left", 0.0)
+        if ev_left and self.phase == "CONTINUOUS":
+            d_ev = ev_left * min(1.0, dt / max(dt, self.ev_end - self.t))
+            self.ev_left = ev_left - d_ev
+            d_pub += d_ev
         self.fv += d_pub
         self.belief += d_pub
         # private information slowly becomes public (fv → belief over days)
@@ -832,7 +839,8 @@ class StockMarket:
             self.vol_z = phi * self.vol_z + math.sqrt(1.0 - phi * phi) * eps
         self._regime_started = True
         self.v_day = math.exp(sd * self.vol_z - sd * sd)
-        sig = ev.LATENT_VOL_FRACTION * self.sigma * self.v_day
+        sig_gap = ev.LATENT_VOL_FRACTION * self.sigma * self.v_day
+        sig = sig_gap * self.spec.range_scale          # intraday part, per-stock fitted scale
         g = self.gap_frac
         sm, gm, vm = self.eng.sigma_market, self.eng.gap_frac_market, self.eng.v_market
         b = self.spec.beta
@@ -841,7 +849,7 @@ class StockMarket:
         mkt_intra = (b * sm * vm) ** 2 * (1.0 - gm * gm)
         self._var_i = max(0.15 * tot_intra, tot_intra - mkt_intra)
         # overnight: the gap s.d. matches the stock's real |open/prev_close − 1|
-        tot_gap = (g * sig) ** 2
+        tot_gap = (g * sig_gap) ** 2
         var_gap_i = max(0.15 * tot_gap, tot_gap - (b * gm * sm * vm) ** 2)
         d = b * overnight_market + self.rng.gauss(0.0, math.sqrt(var_gap_i))
         self.fv += d
@@ -852,6 +860,56 @@ class StockMarket:
         self.open_anchor_c = self.prev_close * math.exp(self.latent_level() - self._close_latent)
         for a in self.agents:
             a.on_day_start(self)
+
+    def adopt_l0(self, st: dict, t: float) -> None:
+        """Continue today from the whole-market layer (simcore.market_l0) without any jump.
+
+        Called right after start_day() when a stock is promoted to full simulation mid-session:
+        previous close, open, high/low, cumulative volume and minute bars are taken over; the
+        consensus (belief) and fundamental value start at the current price; the daily volatility
+        state is the one L0 drew for this stock today."""
+        self.prev_close = int(st["prev_close"])
+        self.dn, self.up = R.price_limits(self.prev_close, self.spec.board)
+        self.open = st.get("open")
+        self.high = st.get("high")
+        self.low = st.get("low")
+        self.last = st.get("last")
+        self.volume = int(st.get("volume", 0))
+        self.amount = float(st.get("amount", 0.0))
+        bars = st.get("bars")
+        if bars and len(bars) == 241:
+            self.bars = bars
+        ref = self.last or st.get("open_plan") or self.prev_close
+        lp = math.log(max(1, ref) / 100.0)
+        self.fv = lp
+        self.belief = lp
+        self.u = 0.0
+        self.S = 0.0
+        self.S_slow = 0.0
+        self._close_latent = math.log(self.prev_close / 100.0)
+        self.open_anchor_c = float(st.get("open_plan") or self.prev_close)
+        if "vol_z" in st:
+            phi, sd = ev.VOL_REGIME_PHI, ev.VOL_REGIME_SD
+            self.vol_z = float(st["vol_z"])
+            self.v_day = math.exp(sd * self.vol_z - sd * sd)
+            sig = ev.LATENT_VOL_FRACTION * self.sigma * self.v_day * self.spec.range_scale
+            g = self.gap_frac
+            sm, gm, vm = self.eng.sigma_market, self.eng.gap_frac_market, self.eng.v_market
+            tot_intra = sig * sig * (1.0 - g * g)
+            mkt_intra = (self.spec.beta * sm * vm) ** 2 * (1.0 - gm * gm)
+            self._var_i = max(0.15 * tot_intra, tot_intra - mkt_intra)
+        self.t = t
+        self.phase = R.phase(t)
+        if self.phase in ("OPEN_AUCTION", "OPEN_AUCTION_NC"):
+            self.auction_indicative = (int(st.get("open_plan") or self.prev_close), 0, 0)
+        self.mid_hist.clear()
+        self.vol_marks.clear()
+        self._last_mark = -1e9
+        self._cache = {}
+        # an unfinished theme/news move of the whole-market layer keeps unfolding here at the same pace
+        self.ev_left = float(st.get("event_left", 0.0))
+        self.ev_end = max(t + 60.0, float(st.get("event_end", t)))
+        self.attention = 1.0 + float(st.get("attention", 0.0)) + (3.0 if st.get("sealed") else 0.0)
 
     def end_day(self) -> dict:
         close = self.last_or_prev()

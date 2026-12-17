@@ -58,6 +58,38 @@ Sources (short keys used in comments):
                   disposition effect among Chinese individual investors.
   [CAPFLOW]       行业通行资金流向口径（按单笔成交金额）：小单 <4 万元，
                   中单 4–20 万元，大单 20–100 万元，超大单 ≥100 万元。
+  [SW-2007]       = [SEASHOLES-2007] (key used in retail.py).
+  [BH-2012]       Ben-David & Hirshleifer, "Are investors really reluctant to
+                  realize their losses?", RFS 25(8) 2485–2532 — selling
+                  propensity is V-shaped in the unrealised return, steeper on
+                  the gain side.
+  [KAUSTIA-2010]  Kaustia, "Prospect theory and the disposition effect", JFQA
+                  45(3) — selling propensity jumps when the price returns to the
+                  purchase price (break-even).
+  [BARBER-2008]   Barber & Odean, "All that glitters", RFS 21(2) — individual
+                  investors are net buyers of attention-grabbing stocks.
+  [JSZZ-2025]     Jones, Shi, X. Zhang, X. Zhang, "Retail trading and return
+                  predictability in China", JFQA 60(1) 68–104 — SSE account data
+                  2016–2019: retail ≈ 85% of volume; small accounts chase daily
+                  momentum, the largest retail accounts trade contrarian.
+  [MARGIN-RULE]   沪深交易所融资融券交易实施细则及券商合同：维持担保比例低于
+                  最低标准（通常 130%）且未按期补足时，券商强制平仓。
+  [BMP-2002]      Bouchaud, Mézard, Potters, "Statistical properties of stock
+                  order books", QF 2 — limit-order placement density decays as a
+                  power law away from the best quote.
+  [JIANCHI-2024]  证监会《上市公司股东减持股份管理暂行办法》2024-05-24 及沪深交易所
+                  股东及董监高减持自律监管指引：大股东集中竞价/大宗交易减持须在首次
+                  卖出前 15 个交易日预披露，每次区间不超过 3 个月；集中竞价任意连续
+                  3 个月不超过总股本 1%（IPO 前股份亦同），大宗交易 2%；控股股东、
+                  实控人破发、破净、分红不达标不得减持。
+  [F10-2026]      东方财富 F10（股东研究/公司概况/股本结构/主要指标/分红融资）快照，
+                  2026-12-16 抓取：data/holders/<sym>.json。
+  [REAL-1D]       真实日K（data/kline_cache，前复权），近 120 个交易日：
+                  日振幅均值/中位数/p90、开盘跳空、实体/振幅 → data/real_targets.json。
+  [REAL-5M]       新浪财经 5 分钟K（data/real_intraday，约 21 个交易日，12 只股票
+                  247 个股日）：成交量与波动的日内 U 型、高低点出现时段。
+  [HOT-PRESENCE]  游资集中在每日少数个股（龙虎榜：涨停、大涨、消息股），多数股票多数
+                  交易日没有游资；进出概率为 ASSUMPTION（见 (e) 节）。
 """
 from __future__ import annotations
 
@@ -213,7 +245,7 @@ OVERNIGHT_SD_FRAC = 0.33
 SENTIMENT_TAU_SEC = 1800.0
 # Retail decision rate in the closing call auction relative to the base rate.
 # Calibrated to the real share of volume in the last 10 minutes (≈6.3%, [REAL-5M]).
-CLOSE_AUCTION_RETAIL_RATE = 1.6
+CLOSE_AUCTION_RETAIL_RATE = 2.4
 # Market makers' quote centre: weight on the micro-price vs the fair-value (latent
 # centre).  ASSUMPTION 0.6 — quotes follow the book but lean toward fair value, so a
 # price displaced from value is corrected within minutes (large-tick stocks too).

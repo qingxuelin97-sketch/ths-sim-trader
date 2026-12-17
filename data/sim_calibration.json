@@ -1,0 +1,20 @@
+{
+ "note": "Per-stock intraday latent-volatility scale so that simulated mean daily range matches the real 120-day mean (data/real_targets.json). Fitted by tools/calib_range.py --fit.",
+ "fitted_at": "2026-12-17 00:02:31",
+ "days_per_stock": 16,
+ "seed": 31,
+ "range_scale": {
+  "sh600519": 0.863,
+  "sz000001": 0.685,
+  "sh600036": 0.985,
+  "sz300750": 0.963,
+  "sh688981": 0.839,
+  "sh688256": 1.043,
+  "sz300059": 0.723,
+  "sz002594": 0.77,
+  "sz002230": 0.962,
+  "sh600797": 0.794,
+  "sz000721": 0.631,
+  "sz000521": 0.712
+ }
+}
