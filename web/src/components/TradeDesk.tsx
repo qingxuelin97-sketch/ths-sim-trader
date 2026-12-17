@@ -22,18 +22,12 @@ export function TradeDesk() {
   }, [draftPrice])
 
   useEffect(() => {
-    if (quote && price === '') {
-      const defP = side === 'BUY' ? (quote.asks?.[0]?.price ?? quote.price) : (quote.bids?.[0]?.price ?? quote.price)
-      if (defP) setPrice(defP.toFixed(2))
+    if (quote && quote.symbol === sym && quote.price) {
+      setPrice(quote.price.toFixed(2))
     }
-  }, [quote?.symbol])
-
-  // Reset price when switching symbol
-  useEffect(() => {
-    if (quote?.price) setPrice(quote.price.toFixed(2))
     setOtype('LIMIT')
     setQty('')
-  }, [sym])
+  }, [sym, quote?.symbol])
 
   const isUS = quote?.currency === 'USD'
   const fx = quote?.fx_rate ?? 1.0

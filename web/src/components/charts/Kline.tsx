@@ -142,7 +142,7 @@ export function KlineChart({ bars, period, height }: Props) {
       ctx.font = font(11)
       const tw = ctx.measureText(txt).width
       const tx = x + (right ? 16 : -16 - tw)
-      ctx.fillStyle = 'rgba(255,255,255,0.9)'
+      ctx.fillStyle = C.bg
       ctx.fillRect(tx - 2, yy - 7, tw + 4, 14)
       ctx.strokeStyle = '#666'
       ctx.lineWidth = 1

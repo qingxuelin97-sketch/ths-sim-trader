@@ -65,7 +65,9 @@ export function DerivativesDesk() {
               <tr key={f.code}>
                 <td>
                   <b>{f.code}</b>
-                  <div className="muted" style={{ fontSize: 10 }}>{f.name.slice(0, 6)}</div>
+                  <div className="muted" style={{ fontSize: 10 }}>
+                    {({ IF: '沪深300', IC: '中盘深证', IM: '双创成长', ES: '标普500' } as Record<string, string>)[f.code] || f.name}
+                  </div>
                 </td>
                 <td className="r num">
                   <div>{fmt.p(f.price)}</div>
@@ -203,14 +205,16 @@ export function DerivativesDesk() {
           <div className="kpi"><span className="k">高评级债(3.8%)</span><span className="v num">¥{fmt.big(d.bond_balance)}</span></div>
           <div className="kpi"><span className="k">可转债(攻守)</span><span className="v num">¥{fmt.big(d.cb_balance)}</span></div>
         </div>
-        <div style={{ display: 'flex', gap: 5, alignItems: 'center' }}>
-          <input value={sleeveAmt} onChange={(e) => setSleeveAmt(e.target.value)} className="num" style={{ flex: 1, height: 28, padding: '0 8px', background: 'var(--bg-surface)', border: '1px solid var(--border-strong)', borderRadius: 5 }} />
-          {([['repo', '逆回购'], ['bond', '债券'], ['cb', '转债']] as const).map(([sl, lbl]) => (
-            <div key={sl} style={{ display: 'flex', gap: 2 }}>
-              <button className="btn-sm accent" onClick={() => exec({ action: 'sleeve', sleeve: sl, amount: Number(sleeveAmt) }, `申购${lbl}`)}>+{lbl}</button>
-              <button className="btn-sm" onClick={() => exec({ action: 'sleeve', sleeve: sl, amount: -Number(sleeveAmt) }, `赎回${lbl}`)}>−</button>
-            </div>
-          ))}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <input value={sleeveAmt} onChange={(e) => setSleeveAmt(e.target.value)} className="num" style={{ height: 28, padding: '0 8px', background: 'var(--bg-surface)', border: '1px solid var(--border-strong)', borderRadius: 5 }} placeholder="配置金额 (CNY)" />
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 5 }}>
+            {([['repo', '逆回购'], ['bond', '债券'], ['cb', '转债']] as const).map(([sl, lbl]) => (
+              <div key={sl} style={{ display: 'flex', gap: 2 }}>
+                <button className="btn-sm accent" style={{ flex: 1 }} onClick={() => exec({ action: 'sleeve', sleeve: sl, amount: Number(sleeveAmt) }, `申购${lbl}`)}>+{lbl}</button>
+                <button className="btn-sm" onClick={() => exec({ action: 'sleeve', sleeve: sl, amount: -Number(sleeveAmt) }, `赎回${lbl}`)}>−</button>
+              </div>
+            ))}
+          </div>
         </div>
       </div>
 

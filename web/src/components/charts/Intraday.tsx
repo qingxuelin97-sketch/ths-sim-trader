@@ -150,7 +150,7 @@ export function IntradayChart({ days, hi, lo, height, compact, overlay, legendRi
     const lab = (text: string, xx: number, yy: number, align: CanvasTextAlign, color: string) => {
       ctx.textAlign = align
       ctx.lineWidth = 3
-      ctx.strokeStyle = 'rgba(255,255,255,0.85)'
+      ctx.strokeStyle = C.bg
       ctx.strokeText(text, xx, yy)
       ctx.fillStyle = color
       ctx.fillText(text, xx, yy)

@@ -85,12 +85,11 @@ export function MarketSidebar({ onSelect }: { onSelect?: () => void }) {
                 <div className="srow-top">
                   <span className="srow-name">{r.name}</span>
                   {tag && <span className={`btag ${tag}`}>{tag}</span>}
-                  {r.t0 && <span className="btag t0">T+0</span>}
                   {surv >= 2 && <span className="btag surv">Lv.{surv}</span>}
                 </div>
                 <div className="srow-sub num">
                   <span>{r.code}</span>
-                  <span>·</span>
+                  {r.t0 && <span className="btag t0">T+0</span>}
                   <span>{r.suspended ? '停牌核查' : r.sector}</span>
                 </div>
               </div>
