@@ -27,7 +27,7 @@ export interface DeviationRadar {
 
 export interface Quote {
   symbol: string; code: string; name: string; board: string; board_cn: string; exchange: string; sector: string
-  currency: string; fx_rate: number; t0: boolean
+  currency: string; fx_rate: number; t0: boolean; total_cap?: number | null
   price: number; prev_close: number; open: number | null; high: number | null; low: number | null
   change: number; pct: number; up_limit: number; dn_limit: number
   volume: number; amount: number; avg_price: number; turnover: number; vol_ratio: number; amplitude: number
@@ -50,6 +50,15 @@ export interface ListRow {
   surv_level?: number
   bid1: number | null; ask1: number | null; speed5: number
 }
+
+/** 报价表一行（/api/market/table）：在 ListRow 基础上带行业、市值、拼音等 */
+export interface MarketRow extends ListRow {
+  industry: string; float_cap: number; total_cap: number; l1: boolean; py: string
+  last_qty?: number          // 现手（后端若提供）
+}
+export interface MarketTable { total: number; offset: number; rows: MarketRow[]; board: string; sort: string; desc: boolean }
+export interface SearchHit { symbol: string; code: string; name: string; py: string; board_cn: string }
+export interface Breadth { up: number; down: number; flat: number; limit_up: number; limit_down: number; amount: number; total: number }
 
 export interface Tick { time: string; price: number; vol: number; dir: 'B' | 'S' | ''; amt: number }
 
@@ -128,7 +137,8 @@ export type UserEvent = FillEvent | RegEvent | { type: string; [k: string]: unkn
 
 export interface Frame {
   type: 'frame'; status: Status; quote: Quote; ticks: Tick[]; minute_tail: MinutePoint[]
-  account: Account; list: ListRow[]; events: UserEvent[]
+  account: Account; list?: ListRow[]; events: UserEvent[]
+  breadth?: Breadth
 }
 
 // ------------------------------------------------------------------ Workbench v3 types

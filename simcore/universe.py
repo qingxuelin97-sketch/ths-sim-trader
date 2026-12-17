@@ -148,8 +148,17 @@ def _load_history(sym: str) -> list[dict]:
         from . import browser
         if browser.in_browser():
             b = browser.remote_klines(sym)
+        elif not a and not sym.startswith("us") and not sym.startswith(("sh000", "sz399", "bj899")):
+            from .datafeed import fetch_daily        # local server: this one stock, fetched once
+            b = fetch_daily(sym)
     if b and (not a or b[-1].get("time", "") > a[-1].get("time", "")):
-        return _bars_from_rows(b)
+        # whole-market bars are unadjusted: show and calibrate them 前复权 (ex-rights gaps removed)
+        from .chips import forward_adjust
+        bars = _bars_from_rows(b)
+        try:
+            return forward_adjust(bars, classify(sym)[1])
+        except Exception:
+            return bars
     return _bars_from_rows(a)
 
 

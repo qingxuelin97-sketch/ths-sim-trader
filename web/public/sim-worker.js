@@ -145,14 +145,24 @@ def export_state():
 def _sym(raw):
     s = R.normalize_symbol(raw)
     if s not in _eng.markets:
-        raise ValueError("该股票不在模拟股票池中")
+        # 全市场任意一只：首次访问时切到完整撮合模拟（与 HTTP 服务端 sym_or_404 一致）
+        ens = getattr(_eng, "ensure_l1", None)
+        if ens is None or ens(s) is None:
+            raise ValueError("该股票不在模拟股票池中")
     return s
 
 def tick(dt):
     _eng.tick_realtime(float(dt))
 
 def make_frame(sym):
-    s = sym if (sym and sym in _eng.markets) else next(iter(_eng.markets))
+    s = None
+    if sym:
+        try:
+            s = _sym(sym)
+        except Exception:
+            s = None
+    if s is None:
+        s = next(iter(_eng.markets))
     msg = {
         "type": "frame",
         "status": V.status(_eng),
@@ -160,10 +170,51 @@ def make_frame(sym):
         "ticks": V.ticks(_eng, s, 40),
         "minute_tail": V.minute(_eng, s)["points"][-3:],
         "account": V.account(_eng),
-        "list": V.stock_list(_eng),
         "events": list(_eng.user_events)[-10:],
     }
+    # 全市场（数千只）时不再每帧推送整表，报价表走 market_table 分页
+    if len(_eng.markets) <= 200:
+        msg["list"] = V.stock_list(_eng)
+    if hasattr(V, "breadth"):
+        try:
+            msg["breadth"] = V.breadth(_eng)
+        except Exception:
+            pass
     return json.dumps(msg, ensure_ascii=False)
+
+_KLINE_SRC = None
+
+def _kline_period_ok(p):
+    # 旧引擎只支持 day/week/month；新引擎（分钟/季/年K）在源码里会出现这些周期字面量
+    global _KLINE_SRC
+    if p in ("day", "week", "month"):
+        return True
+    if p not in ("1m", "5m", "15m", "30m", "60m", "quarter", "year"):
+        return False
+    if _KLINE_SRC is None:
+        import inspect
+        src = ""
+        for mod in ("simcore.views", "simcore.market"):
+            try:
+                import importlib
+                src += inspect.getsource(importlib.import_module(mod))
+            except Exception:
+                pass
+        _KLINE_SRC = src
+    return f'"{p}"' in _KLINE_SRC or f"'{p}'" in _KLINE_SRC
+
+def _view(name):
+    fn = getattr(V, name, None)
+    if fn is None:
+        raise ValueError(f"未知接口: {name}")
+    return fn
+
+def _call_kw_or_pos(fn, keys, a):
+    kw = {k: a.get(k) for k in keys if a.get(k) is not None}
+    try:
+        return fn(_eng, **kw)
+    except TypeError:
+        return fn(_eng, *[a.get(k) for k in keys])
 
 def handle_rpc(method, args_json):
     global _eng
@@ -185,8 +236,8 @@ def handle_rpc(method, args_json):
             res = V.minute5(_eng, _sym(a["s"]))
         elif method == "kline":
             period = a.get("period", "day")
-            if period not in ("day", "week", "month"):
-                raise ValueError("period 只能是 day / week / month")
+            if not _kline_period_ok(period):
+                raise ValueError("暂不支持该K线周期")
             res = V.kline(_eng, _sym(a["s"]), max(10, min(1000, int(a.get("limit", 300)))), period)
         elif method == "flow":
             res = V.flow(_eng, _sym(a["s"]))
@@ -282,6 +333,29 @@ def handle_rpc(method, args_json):
             if not r.get("ok"):
                 return json.dumps({"ok": False, "err": r.get("err", "操作失败")}, ensure_ascii=False)
             res = r
+        # ---- v4 全市场接口：与 HTTP /api/market/table /api/search /api/breadth /api/watchlist /api/focus 同名同参
+        elif method == "market_table":
+            a2 = dict(a)
+            a2["desc"] = bool(a.get("desc", True))
+            a2["offset"] = int(a.get("offset") or 0)
+            a2["limit"] = max(1, min(500, int(a.get("limit") or 100)))
+            res = _call_kw_or_pos(_view("market_table"), ("board", "sort", "desc", "offset", "limit"), a2)
+        elif method == "search":
+            res = _call_kw_or_pos(_view("search"), ("q", "limit"), {"q": str(a.get("q", "")), "limit": int(a.get("limit") or 10)})
+        elif method == "breadth":
+            res = _view("breadth")(_eng)
+        elif method == "watchlist":
+            if not hasattr(_eng, "watchlist") or not hasattr(_eng, "watch"):
+                raise ValueError("未知接口: watchlist")
+            act = a.get("action")
+            if a.get("symbol") and act in ("add", "remove"):
+                s = _sym(a["symbol"]) if act == "add" else R.normalize_symbol(a["symbol"])
+                res = list(_eng.watch(s, act))
+            else:
+                res = list(_eng.watchlist)
+        elif method == "focus":
+            s = _sym(a.get("symbol") or a.get("s") or "")
+            res = V.book_l2(_eng, s)
         else:
             raise ValueError(f"未知接口: {method}")
         return json.dumps({"ok": True, "data": res}, ensure_ascii=False)
@@ -306,6 +380,14 @@ async function boot(savedState) {
     ]);
     pyodide = py;
 
+    // 全市场层（5000+ 只 A 股）依赖 numpy；Pyodide 需显式加载，失败则只跑精选股票
+    postBoot('正在加载全市场计算库（numpy）…', 58);
+    try {
+      await pyodide.loadPackage('numpy');
+    } catch (e) {
+      // ignore: 引擎会退回精选股票模式
+    }
+
     postBoot('正在挂载历史行情、十大股东快照与撮合引擎…', 65);
     for (const [relPath, content] of Object.entries(bundle.files)) {
       const full = '/app/' + relPath;
@@ -315,7 +397,7 @@ async function boot(savedState) {
     }
     pyodide.runPython('import sys; sys.path.insert(0, "/app")');
 
-    postBoot('正在初始化 12 只股票限价订单簿与对手盘…', 85);
+    postBoot('正在初始化全市场订单簿与对手盘…', 85);
     pyodide.runPython(BRIDGE_PY);
     const initFn = pyodide.globals.get('init_engine');
     initFn(savedState || null);
@@ -402,6 +484,7 @@ self.onmessage = async (ev) => {
       const raw = handleRpcFn(method, JSON.stringify(args || {}));
       const parsed = JSON.parse(raw);
       self.postMessage({ type: 'rpc_res', id, ok: parsed.ok, data: parsed.data, err: parsed.err });
+      if (method === 'watchlist' && args && args.action) persistState();
       if (method === 'order' || method === 'cancel' || method === 'cancel_all' || method === 'control') {
         pushFrame();
         if (method === 'control' && args?.action === 'reset_account') {

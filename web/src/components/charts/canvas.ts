@@ -1,66 +1,40 @@
 import { useEffect, useRef, useState } from 'react'
 
-export type ThemeName = 'obsidian' | 'ivory'
+/** 红涨绿跌（默认）/ 绿涨红跌 */
 export type ColorPalette = 'cn' | 'us'
 
-interface ChartPalette {
-  bg: string; grid: string; gridMid: string; axis: string; text: string
-  up: string; down: string; flat: string; line: string; fillTop: string; fillBot: string
-  avg: string; cross: string; tagBg: string; ma: string[]; up2: string; blue: string
+export interface ChartPalette {
+  bg: string; grid: string; gridDark: string; axis: string; text: string; text2: string
+  up: string; down: string; flat: string; line: string; avg: string; cross: string; tagBg: string
+  ma: string[]; blue: string
 }
 
-const DARK_BASE: Omit<ChartPalette, 'up' | 'down' | 'up2'> = {
-  bg: '#10151f',
-  grid: '#1a2232',
-  gridMid: '#263248',
-  axis: '#64748b',
-  text: '#e2e8f0',
-  flat: '#7b8aa3',
-  line: '#3b82f6',
-  fillTop: 'rgba(59,130,246,0.22)',
-  fillBot: 'rgba(59,130,246,0.01)',
-  avg: '#f59e0b',
-  cross: '#7f92b0',
-  tagBg: '#1e293b',
-  ma: ['#cbd5e1', '#e879f9', '#f59e0b', '#38bdf8'],
-  blue: '#3b82f6',
-}
-
-const LIGHT_BASE: Omit<ChartPalette, 'up' | 'down' | 'up2'> = {
-  bg: '#ffffff',
-  grid: '#efede8',
-  gridMid: '#dad6cc',
-  axis: '#7f899a',
-  text: '#1c2230',
-  flat: '#7f899a',
-  line: '#2563eb',
-  fillTop: 'rgba(37,99,235,0.16)',
-  fillBot: 'rgba(37,99,235,0.01)',
-  avg: '#d97706',
-  cross: '#64748b',
-  tagBg: '#334155',
-  ma: ['#334155', '#c026d3', '#d97706', '#2563eb'],
-  blue: '#2563eb',
-}
+const RED = '#E4393C'
+const GREEN = '#009944'
 
 function computePalette(): ChartPalette {
-  const ds = typeof document !== 'undefined' ? document.documentElement.dataset : {}
-  const isLight = ds.theme === 'ivory'
-  const isUS = ds.palette === 'us'
-  const base = isLight ? LIGHT_BASE : DARK_BASE
-  const red = isLight ? '#d9303e' : '#f24957'
-  const green = isLight ? '#0b9e63' : '#1dc982'
-  const red2 = isLight ? '#eb5763' : '#ff6b78'
-  const green2 = isLight ? '#18b574' : '#34d896'
+  const isUS = typeof document !== 'undefined' && document.documentElement.dataset.palette === 'us'
   return {
-    ...base,
-    up: isUS ? green : red,
-    down: isUS ? red : green,
-    up2: isUS ? green2 : red2,
+    bg: '#FFFFFF',
+    grid: '#EBEBEB',
+    gridDark: '#C8C8C8',
+    axis: '#666666',
+    text: '#222222',
+    text2: '#888888',
+    up: isUS ? GREEN : RED,
+    down: isUS ? RED : GREEN,
+    flat: '#333333',
+    line: '#1E5BC6',              // 分时价格线：深蓝
+    avg: '#F5A623',               // 均价线：黄橙
+    cross: '#7A7A7A',
+    tagBg: '#3C5A8C',
+    // MA5 MA10 MA20 MA30 MA60
+    ma: ['#333333', '#F5A623', '#C838C8', '#2CA02C', '#1E5BC6'],
+    blue: '#1E5BC6',
   }
 }
 
-/** Dynamic theme-aware chart palette (mutated in-place on theme switch so existing imports always stay fresh). */
+/** 图表配色（随涨跌色切换原地更新） */
 export const C: ChartPalette = computePalette()
 
 let themeVersion = 0
@@ -82,8 +56,8 @@ export function useThemeVersion(): number {
   return v
 }
 
-export const NUM_FONT = '"JetBrains Mono","DIN Alternate","Bahnschrift","Roboto Mono",ui-monospace,monospace'
-export const font = (px: number, weight = 500) => `${weight} ${px}px ${NUM_FONT}`
+export const NUM_FONT = 'Arial,"Microsoft YaHei","PingFang SC","WenQuanYi Zen Hei",sans-serif'
+export const font = (px: number, weight = 400) => `${weight} ${px}px ${NUM_FONT}`
 
 export function useCanvas(draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void, deps: unknown[]) {
   const ref = useRef<HTMLCanvasElement>(null)
@@ -105,6 +79,8 @@ export function useCanvas(draw: (ctx: CanvasRenderingContext2D, w: number, h: nu
     const W = Math.round(size.w * dpr), H = Math.round(size.h * dpr)
     if (cv.width !== W) cv.width = W
     if (cv.height !== H) cv.height = H
+    cv.style.width = `${size.w}px`
+    cv.style.height = `${size.h}px`
     const ctx = cv.getContext('2d')
     if (!ctx) return
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
@@ -142,46 +118,25 @@ export function vline(ctx: CanvasRenderingContext2D, x: number, y1: number, y2: 
   ctx.restore()
 }
 
-export function tag(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, align: 'left' | 'right' | 'center', bg = C.tagBg) {
+/** 坐标轴上的十字光标数值标签（深色底白字，方角） */
+export function tag(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, align: 'left' | 'right' | 'center', minX = 0, maxX = 1e9) {
   ctx.save()
-  ctx.font = font(10.5, 600)
-  const w = ctx.measureText(text).width + 10
-  const h = 16
+  ctx.font = font(12)
+  const w = Math.ceil(ctx.measureText(text).width) + 8
+  const h = 17
   let bx = align === 'left' ? x : align === 'right' ? x - w : x - w / 2
-  bx = Math.max(0, bx)
+  bx = Math.max(minX, Math.min(maxX - w, bx))
   const by = Math.round(y - h / 2)
-  ctx.fillStyle = bg
-  roundRect(ctx, bx, by, w, h, 3)
-  ctx.fill()
-  ctx.fillStyle = '#f8fafc'
+  ctx.fillStyle = C.tagBg
+  ctx.fillRect(Math.round(bx), by, w, h)
+  ctx.fillStyle = '#FFFFFF'
   ctx.textAlign = 'left'
   ctx.textBaseline = 'middle'
-  ctx.fillText(text, bx + 5, by + h / 2 + 0.5)
+  ctx.fillText(text, Math.round(bx) + 4, by + h / 2 + 0.5)
   ctx.restore()
 }
 
-export function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
-  ctx.beginPath()
-  ctx.moveTo(x + r, y)
-  ctx.arcTo(x + w, y, x + w, y + h, r)
-  ctx.arcTo(x + w, y + h, x, y + h, r)
-  ctx.arcTo(x, y + h, x, y, r)
-  ctx.arcTo(x, y, x + w, y, r)
-  ctx.closePath()
-}
-
 export const colorOf = (v: number, ref: number) => (v > ref + 1e-9 ? C.up : v < ref - 1e-9 ? C.down : C.flat)
-
-export function sma(vals: number[], n: number): (number | null)[] {
-  const out: (number | null)[] = []
-  let s = 0
-  for (let i = 0; i < vals.length; i++) {
-    s += vals[i]
-    if (i >= n) s -= vals[i - n]
-    out.push(i >= n - 1 ? s / n : null)
-  }
-  return out
-}
 
 export function minuteClock(i: number): string {
   if (i <= 0) return '09:30'

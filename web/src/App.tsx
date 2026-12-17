@@ -1,181 +1,154 @@
-import { useEffect, useState } from 'react'
-import { fmt } from './api'
-import { IconMarkets, IconPortfolio, IconPro, IconReview, IconSearch, IconSettings, IconTrade } from './components/NavIcons'
-import { RoleHallModal, SearchModal, ToastOverlay } from './components/RoleHallModal'
-import { SimProvider, useSim, type PrimaryNav } from './store'
-import { MarketView } from './views/MarketView'
-import { PortfolioView } from './views/PortfolioView'
-import { ProDeskView } from './views/ProDeskView'
-import { ReviewView } from './views/ReviewView'
-import { TradeView } from './views/TradeView'
+import { useEffect, useRef, useState } from 'react'
+import { KeySprite } from './shell/KeySprite'
+import { MenuBar } from './shell/MenuBar'
+import { MsgBoxHost, ToastHost } from './shell/Dialogs'
+import { StatusBar } from './shell/StatusBar'
+import { Toolbar } from './shell/Toolbar'
+import { WinHost } from './shell/WinHost'
+import { SimProvider, useSim, type Sim } from './store'
+import { QuoteTable, rowHeight } from './views/QuoteTable'
+import { StockPage } from './views/StockPage'
+import { TradePanel } from './views/TradePanel'
 import { workerBridge, type BootState } from './workerClient'
 
-function Shell() {
-  const {
-    status, conn, account, workbench, nav, setNav, theme, setTheme, palette, setPalette,
-    ctl, setRoleHallOpen,
-  } = useSim()
-  const [searchOpen, setSearchOpen] = useState(false)
-  const [settingsOpen, setSettingsOpen] = useState(false)
+const isTyping = (el: EventTarget | null) => {
+  const t = el as HTMLElement | null
+  return !!t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA' || t.isContentEditable)
+}
 
+/** 全局快捷键（同花顺习惯） */
+function useHotkeys(s: Sim) {
+  const ref = useRef(s)
+  ref.current = s
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      const S = ref.current
+      if (e.defaultPrevented || S.msg) return
+      const k = e.key
+      const typing = isTyping(e.target)
+
+      // F 功能键在任何位置都有效
+      if (/^F\d{1,2}$/.test(k) && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        let done = true
+        switch (k) {
+          case 'F1': S.openTrade('buy'); break
+          case 'F2': S.openTrade('sell'); break
+          case 'F3': S.openTrade('cancel'); break
+          case 'F4': S.openTrade('funds'); break
+          case 'F5':
+            if (S.page === 'list') S.openStock(S.sym, 'min')
+            else S.setChartMode(S.chartMode === 'min' || S.chartMode === 'min5' ? 'day' : 'min')
+            break
+          case 'F6': S.setBoard('watch'); break
+          case 'F10': S.openStock(S.sym); S.setInfoTab('zhi'); break
+          case 'F12': S.setTradeOpen(!S.tradeOpen); break
+          default: done = false
+        }
+        if (done) { e.preventDefault(); (document.activeElement as HTMLElement | null)?.blur?.() }
+        return
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return
+
+      if (k === 'Escape') {
+        if (typing) { (e.target as HTMLElement).blur(); return }
+        if (S.spriteSeed !== null) { S.closeSprite(); return }
+        if (S.windows.length) {
+          const top = S.windows.reduce((a, b) => (b.z > a.z ? b : a))
+          S.closeWin(top.id)
+          e.preventDefault()
+          return
+        }
+        if (S.page === 'stock') {
+          if (S.chartKeys.current?.('Escape')) return
+          S.backToList()
+        }
+        return
+      }
+      if (typing) return
+
+      // 键盘精灵
+      if (/^[0-9a-zA-Z]$/.test(k)) {
         e.preventDefault()
-        setSearchOpen((v) => !v)
+        S.openSprite(k)
+        return
+      }
+
+      if (k === 'Insert') { S.addWatch(S.sym); e.preventDefault(); return }
+      if (k === 'Delete') { S.removeWatch(S.sym); e.preventDefault(); return }
+
+      if (S.page === 'list') {
+        const total = Math.max(0, S.table.total)
+        const pageRows = Math.max(1, Math.floor((window.innerHeight - 52 - 22 - 26 - (S.tradeOpen ? 260 : 0) - 26) / rowHeight()) - 1)
+        let n: number | null = null
+        if (k === 'ArrowDown') n = S.selIndex + 1
+        else if (k === 'ArrowUp') n = S.selIndex - 1
+        else if (k === 'PageDown') n = S.selIndex + pageRows
+        else if (k === 'PageUp') n = S.selIndex - pageRows
+        else if (k === 'Home') n = 0
+        else if (k === 'End') n = total - 1
+        else if (k === 'Enter') {
+          const r = S.table.row(S.selIndex)
+          if (r) S.openStock(r.symbol)
+          e.preventDefault()
+          return
+        }
+        if (n !== null && total > 0) {
+          e.preventDefault()
+          S.setSelIndex(Math.max(0, Math.min(total - 1, n)))
+        }
+        return
+      }
+
+      // 个股页
+      if (k === 'PageDown' || k === 'PageUp') { e.preventDefault(); S.stepStock(k === 'PageDown' ? 1 : -1); return }
+      if (k === 'ArrowUp' || k === 'ArrowDown') {
+        e.preventDefault()
+        const isK = S.chartMode !== 'min' && S.chartMode !== 'min5'
+        if (isK && S.chartKeys.current?.(k)) return
+        S.stepStock(k === 'ArrowDown' ? 1 : -1)
+        return
+      }
+      if (k === 'ArrowLeft' || k === 'ArrowRight') {
+        if (S.chartKeys.current?.(k)) e.preventDefault()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [])
+}
 
-  const heldCount = (account?.positions || []).filter((p) => p.total > 0).length
-  const breaches = workbench?.compliance.breach_count ?? 0
-  const netEq = workbench?.derivatives.net_equity ?? account?.equity ?? 0
-  const role = workbench?.role
-  const regime = status?.session_regime ?? 'OPEN_PRIME'
-  const regimeCls = regime === 'MIDDAY_LULL' ? 'lull' : regime === 'CLOSE_FOCUS' ? 'focus' : 'prime'
-
-  const NAV_ITEMS: { id: PrimaryNav; label: string; icon: React.ReactNode; badge?: number; danger?: boolean }[] = [
-    { id: 'portfolio', label: '持仓', icon: <IconPortfolio />, badge: heldCount > 0 ? heldCount : undefined },
-    { id: 'markets', label: '行情', icon: <IconMarkets /> },
-    { id: 'trade', label: '交易', icon: <IconTrade /> },
-    { id: 'pro', label: '专业台', icon: <IconPro />, badge: breaches > 0 ? breaches : undefined, danger: breaches > 0 },
-    { id: 'review', label: '复盘', icon: <IconReview /> },
-  ]
-
+function Shell() {
+  const s = useSim()
+  useHotkeys(s)
+  useEffect(() => {
+    document.title = s.page === 'stock' && s.quote ? `${s.quote.name} ${s.quote.code} - 模拟炒股` : '模拟炒股'
+  }, [s.page, s.quote?.name])
   return (
-    <div className="shell" onClick={() => settingsOpen && setSettingsOpen(false)}>
-      {/* LEFT: Ultra-Clean 5-Category Primary Navigation Rail */}
-      <nav className="rail" aria-label="主导航">
-        <div className="rail-logo" title="QUANT·DESK 全市场模拟终端">QD</div>
-        {NAV_ITEMS.map((item) => (
-          <button
-            key={item.id}
-            className={`rail-btn ${nav === item.id ? 'on' : ''}`}
-            onClick={() => setNav(item.id)}
-          >
-            {item.icon}
-            <span>{item.label}</span>
-            {item.badge !== undefined && (
-              <span className={`rail-badge num ${item.danger ? 'danger' : ''}`}>{item.badge}</span>
-            )}
-          </button>
-        ))}
-        <div className="rail-spacer" />
-      </nav>
-
-      {/* RIGHT: Minimal Top Header + Active Category Workspace */}
-      <div className="main-col">
-        <header className="header">
-          <button className="hdr-search" onClick={() => setSearchOpen(true)}>
-            <IconSearch />
-            <span>搜索股票代码 / 简称 / 拼音…</span>
-            <span className="hdr-kbd">⌘K</span>
-          </button>
-
-          <div className="hdr-clock">
-            <span className={`live-dot ${conn ? '' : 'off'}`} />
-            <span className="clock-main num">{status?.time || '09:15:00'}</span>
-            <span className="clock-sub num">{status?.date || ''}</span>
-            <span className={`regime-tag ${regimeCls}`}>
-              {status?.session_regime_cn || status?.phase_cn || '盘前'}
-            </span>
-            <div className="play-grp">
-              <button className={`pbtn ${status?.paused ? 'on' : ''}`} onClick={() => ctl(status?.paused ? 'resume' : 'pause')}>
-                {status?.paused ? '▶' : '⏸'}
-              </button>
-              {[1, 5, 20].map((sp) => (
-                <button key={sp} className={`pbtn num ${status?.speed === sp ? 'on' : ''}`} onClick={() => ctl('speed', sp)}>
-                  {sp}×
-                </button>
-              ))}
-              <button className="pbtn" onClick={() => ctl('run_to_close')} title="推进到收盘生成复盘">收盘</button>
-              <button className="pbtn" onClick={() => ctl('next_day')} title="跳至下一交易日">次日</button>
-            </div>
-          </div>
-
-          <div className="hdr-right" onClick={(e) => e.stopPropagation()}>
-            <button className="equity-pill" onClick={() => setNav('portfolio')} title="点击查看我的全部资产与持仓明细">
-              <span className="lbl">总资产</span>
-              <span className="val num">¥{fmt.big(netEq)}</span>
-            </button>
-
-            <button className="role-chip" onClick={() => setRoleHallOpen(true)} title="点击切换 6 大主控身份与资金规模">
-              <span className="role-dot" style={{ background: role?.accent || '#3b82f6' }} />
-              <span className="role-chip-t">{role?.short || '主力/游资'}</span>
-              <span className="role-chip-cap num">{role?.tier_info?.label || '100万'}</span>
-            </button>
-
-            <button className="icon-btn" onClick={() => setSettingsOpen((v) => !v)} title="主题与系统设置">
-              <IconSettings />
-            </button>
-
-            {settingsOpen && (
-              <div className="popover">
-                <div className="pop-row">
-                  <span className="pop-lbl">外观主题</span>
-                  <div className="seg-2">
-                    <button className={`neutral ${theme === 'obsidian' ? 'on' : ''}`} onClick={() => setTheme('obsidian')}>暗夜深邃</button>
-                    <button className={`neutral ${theme === 'ivory' ? 'on' : ''}`} onClick={() => setTheme('ivory')}>清雅浅色</button>
-                  </div>
-                </div>
-                <div className="pop-row">
-                  <span className="pop-lbl">涨跌色标习惯</span>
-                  <div className="seg-2">
-                    <button className={`neutral ${palette === 'cn' ? 'on' : ''}`} onClick={() => setPalette('cn')}>红涨绿跌</button>
-                    <button className={`neutral ${palette === 'us' ? 'on' : ''}`} onClick={() => setPalette('us')}>绿涨红跌</button>
-                  </div>
-                </div>
-                <div className="pop-row" style={{ paddingTop: 6, borderTop: '1px solid var(--border)' }}>
-                  <button
-                    className="btn-sm danger"
-                    onClick={() => {
-                      setSettingsOpen(false)
-                      if (window.confirm('确认清空当前模拟进度并重置账户？')) ctl('reset_account')
-                    }}
-                  >
-                    重置模拟账户与进度
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        </header>
-
-        <main className={`stage ${nav === 'trade' ? 'tight' : ''}`}>
-          {nav === 'portfolio' && <PortfolioView />}
-          {nav === 'markets' && <MarketView />}
-          {nav === 'trade' && <TradeView onOpenSearch={() => setSearchOpen(true)} />}
-          {nav === 'pro' && <ProDeskView />}
-          {nav === 'review' && <ReviewView />}
-        </main>
-      </div>
-
-      <RoleHallModal />
-      <SearchModal open={searchOpen} onClose={() => setSearchOpen(false)} />
-      <ToastOverlay />
+    <div className="app" onContextMenu={(e) => { if (!isTyping(e.target)) e.preventDefault() }}>
+      <MenuBar />
+      <Toolbar />
+      <main className="main">{s.page === 'list' ? <QuoteTable /> : <StockPage />}</main>
+      <TradePanel />
+      <StatusBar />
+      <WinHost />
+      <KeySprite />
+      <ToastHost />
+      <MsgBoxHost />
     </div>
   )
 }
 
 function BootScreen({ boot }: { boot: BootState }) {
   return (
-    <div className="boot-screen">
-      <div className="boot-card">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          <div className="rail-logo" style={{ marginBottom: 0 }}>QD</div>
-          <div>
-            <div style={{ fontSize: 17, fontWeight: 800 }}>QUANT·DESK · 正在启动引擎</div>
-            <div className="muted" style={{ fontSize: 12 }}>浏览器本地 WebAssembly 全市场撮合沙盘</div>
-          </div>
+    <div className="boot">
+      <div className="boot-box">
+        <div className="win-tb"><span className="win-title">模拟炒股</span></div>
+        <div className="boot-body">
+          <div className="boot-t"><span className="mb-mark">模</span>正在启动模拟撮合引擎…</div>
+          <div className="boot-bar"><i style={{ width: `${Math.max(5, boot.pct)}%` }} /></div>
+          <div className="boot-s num"><span>{boot.error ? `加载异常：${boot.error}` : boot.stage}</span><span>{boot.pct}%</span></div>
+          {boot.error && <button className="btn btn-def" onClick={() => window.location.reload()}>重新加载</button>}
         </div>
-        <div className="boot-bar"><div className="boot-fill" style={{ width: `${Math.max(5, boot.pct)}%` }} /></div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }} className="muted num">
-          <span>{boot.error ? `加载异常：${boot.error}` : boot.stage}</span>
-          <span>{boot.pct}%</span>
-        </div>
-        {boot.error && <button className="btn primary" onClick={() => window.location.reload()}>重新加载</button>}
       </div>
     </div>
   )

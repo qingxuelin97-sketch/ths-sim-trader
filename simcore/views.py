@@ -42,6 +42,13 @@ def _vol_ratio(m: StockMarket) -> float:
     return round(m.volume / mins / max(1.0, avg_min), 2)
 
 
+def _total_cap(eng: SimEngine, sym: str, last_c: int) -> Optional[float]:
+    wm = getattr(eng, "l0", None)
+    if wm is not None and sym in wm.index:
+        return round(float(wm.total_shares[wm.index[sym]]) * last_c / 100.0, 0)
+    return None
+
+
 def quote(eng: SimEngine, sym: str, levels: int = 5) -> dict[str, Any]:
     m = eng.markets[sym]
     last = m.last_or_prev()
@@ -98,6 +105,7 @@ def quote(eng: SimEngine, sym: str, levels: int = 5) -> dict[str, Any]:
         "bids": bids_out,
         "asks": asks_out,
         "float_cap": round(fs * last / 100.0, 0), "float_shares": fs,
+        "total_cap": _total_cap(eng, sym, last),
         "phase": m.phase, "phase_cn": R.PHASE_CN.get(m.phase, m.phase), "time": R.clock_str(m.t),
         "suspended": m.suspended, "sealed_up": m.sealed_up(), "sealed_dn": m.sealed_dn(),
         "auction": {"price": _p(ind_p), "vol": ind_v // div, "imbalance": ind_imb // div} if auction else None,
@@ -443,7 +451,18 @@ def workbench(eng: SimEngine, active_symbol: Optional[str] = None) -> dict[str, 
 # ---------------------------------------------------------------------------- whole market (v4)
 
 SORT_KEYS = {"pct", "price", "change", "volume", "amount", "turnover", "vol_ratio", "amplitude", "speed",
-             "float_cap", "total_cap", "code"}
+             "float_cap", "total_cap", "code", "order"}
+
+
+def _board_ok(row: dict[str, Any], board: str, eng: SimEngine) -> bool:
+    b, ex = row.get("board"), row.get("exchange")
+    if board in ("all", "", None):
+        return b != "US"
+    return {"sh": ex == "SH", "sz": ex == "SZ", "bj": b == "BSE", "cyb": b == "CHINEXT", "kcb": b == "STAR",
+            "st": "ST" in str(row.get("name", "")).upper(), "us": b == "US",
+            "watch": row["symbol"] in eng.watchlist,
+            "hold": eng.user.holdings.get(row["symbol"]) is not None and eng.user.holdings[row["symbol"]].total > 0,
+            }.get(board, True)
 
 
 def _l1_row(eng: SimEngine, sym: str) -> dict[str, Any]:
@@ -479,6 +498,7 @@ def stock_list_rows(eng: SimEngine, syms: list[str]) -> list[dict[str, Any]]:
             r["bid1"] = _p(m.book.best_bid())
             r["ask1"] = _p(m.book.best_ask())
         r["speed5"] = round(m.ret_over(300.0) * 100, 2)
+        r["last_qty"] = q["last_qty"]
         out.append(r)
     return out
 
@@ -517,6 +537,7 @@ def _l0_rows(eng: SimEngine, idx: list[int], cols: dict[str, Any]) -> list[dict[
             "bid1": bid1, "ask1": ask1, "speed5": round(float(cols["speed"][i]), 2),
             "industry": wm.industries[int(wm.ind[i])], "float_cap": round(float(cols["float_cap"][i]), 0),
             "total_cap": round(float(cols["total_cap"][i]), 0), "l1": False, "py": wm.py[i],
+            "last_qty": int(wm.last_qty[i]),
         })
     return out
 
@@ -531,10 +552,14 @@ def market_table(eng: SimEngine, board: str = "all", sort: str = "pct", desc: bo
     offset = max(0, int(offset))
     extra: list[str] = []
     if wm is None:
-        rows = stock_list(eng)
-        if board == "watch":
-            rows = [r for r in rows if r["symbol"] in eng.watchlist]
-        rows.sort(key=lambda r: (r.get(sort) or 0) if sort != "code" else r["code"], reverse=desc)
+        rows = [r for r in stock_list_rows(eng, list(eng.markets)) if _board_ok(r, board, eng)]
+        if sort == "order" and board == "watch":
+            pos = {s: k for k, s in enumerate(eng.watchlist)}
+            rows.sort(key=lambda r: pos.get(r["symbol"], 1e9))
+        elif sort in ("order", "code"):
+            rows.sort(key=lambda r: r["code"], reverse=desc and sort == "code")
+        else:
+            rows.sort(key=lambda r: (r.get(sort) or 0), reverse=desc)
         return {"total": len(rows), "offset": offset, "rows": rows[offset:offset + limit], "board": board,
                 "sort": sort, "desc": desc}
     t = eng.t
@@ -553,15 +578,14 @@ def market_table(eng: SimEngine, board: str = "all", sort: str = "pct", desc: bo
         extra = [s for s, m in eng.markets.items() if m.is_us]
     else:
         idx = np.where(wm.board_mask(board))[0]
-    if sort == "code":
-        key = np.array([int(wm.codes[i]) if wm.codes[i].isdigit() else 0 for i in idx])
+    if sort == "order" and board in ("watch", "hold"):
+        order = idx                                  # the user's own order (自选股 / 持仓股)
     else:
-        key = np.nan_to_num(np.asarray(cols[sort], dtype=float)[idx], nan=-1e18)
-        if board == "watch":
-            key = key  # watchlist keeps its own order unless a column is chosen explicitly
-    if board == "watch" and sort == "pct" and not desc:
-        order = idx
-    else:
+        if sort in ("code", "order"):
+            key = np.array([int(wm.codes[i]) if wm.codes[i].isdigit() else 0 for i in idx])
+            desc = desc and sort == "code"
+        else:
+            key = np.nan_to_num(np.asarray(cols[sort], dtype=float)[idx], nan=-1e18)
         o = np.argsort(key, kind="stable")
         order = idx[o[::-1]] if desc else idx[o]
     total = int(len(order)) + len(extra)

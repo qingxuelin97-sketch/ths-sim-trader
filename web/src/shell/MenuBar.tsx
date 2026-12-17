@@ -1,0 +1,196 @@
+import { useEffect, useRef, useState } from 'react'
+import { fmt, weekShort, type Board } from '../api'
+import { BOARD_CN, useSim, type ChartMode, type InfoTab, type WinId } from '../store'
+
+type Item =
+  | { sep: true }
+  | { label: string; key?: string; run: () => void; checked?: boolean; disabled?: boolean }
+
+const SEP: Item = { sep: true }
+
+/** 顶部菜单栏：系统 功能 报价 分析 交易 智能 工具 帮助 + 右侧身份/资产/时钟/速度 */
+export function MenuBar() {
+  const s = useSim()
+  const {
+    status, account, workbench, sym, page, tradeOpen, confirmOrders, palette, watch,
+    setBoard, openStock, backToList, setInfoTab, openTrade, setTradeOpen, openWin, setConfirmOrders, setPalette,
+    ctl, confirm, toggleWatch, chartMode,
+  } = s
+  const [open, setOpen] = useState<string | null>(null)
+  const barRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const onDown = (e: MouseEvent) => { if (!barRef.current?.contains(e.target as Node)) setOpen(null) }
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); setOpen(null) } }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey, true)
+    return () => { window.removeEventListener('mousedown', onDown); window.removeEventListener('keydown', onKey, true) }
+  }, [open])
+
+  const stock = (mode?: ChartMode, tab?: InfoTab) => () => { openStock(sym, mode); if (tab) setInfoTab(tab) }
+  const win = (id: WinId, tab?: string) => () => openWin(id, tab)
+  const board = (b: Board) => () => setBoard(b)
+  const speed = status?.speed ?? 1
+  const inWatch = watch.includes(sym)
+  const reset = async () => {
+    if (await confirm('确认清空当前模拟进度并重置账户？此操作不可恢复。', { title: '重置账户', icon: 'warn' })) ctl('reset_account')
+  }
+
+  const MENUS: [string, Item[]][] = [
+    ['系统', [
+      { label: '显示交易面板', key: 'F12', checked: tradeOpen, run: () => setTradeOpen(!tradeOpen) },
+      { label: '下单前确认', checked: confirmOrders, run: () => setConfirmOrders(!confirmOrders) },
+      SEP,
+      { label: '红涨绿跌', checked: palette === 'cn', run: () => setPalette('cn') },
+      { label: '绿涨红跌', checked: palette === 'us', run: () => setPalette('us') },
+      SEP,
+      { label: '收盘后自动进入下一交易日', checked: !!status?.auto_next_day, run: () => ctl('auto_next_day', !status?.auto_next_day) },
+      SEP,
+      { label: '重置模拟账户…', run: reset },
+    ]],
+    ['功能', [
+      { label: '行情报价表', key: 'Esc', run: backToList },
+      { label: '个股分时', key: 'F5', run: stock('min') },
+      { label: '个股K线', run: stock('day') },
+      SEP,
+      { label: inWatch ? '删除自选股' : '加入自选股', key: inWatch ? 'Del' : 'Ins', run: () => toggleWatch(sym) },
+      SEP,
+      { label: '短线精灵', run: win('shortline') },
+      { label: '账户总览', run: win('portfolio') },
+      { label: '监管档案', run: win('review', 'debrief') },
+    ]],
+    ['报价', [
+      { label: '自选股', key: 'F6', checked: page === 'list' && s.board === 'watch', run: board('watch') },
+      SEP,
+      ...(['all', 'sh', 'sz', 'cyb', 'kcb', 'bj', 'st', 'hold'] as Board[]).map((b) => ({
+        label: BOARD_CN[b], checked: page === 'list' && s.board === b, run: board(b),
+      } as Item)),
+      SEP,
+      { label: '美股', checked: page === 'list' && s.board === 'us', run: board('us') },
+    ]],
+    ['分析', [
+      { label: '分时走势', key: 'F5', checked: page === 'stock' && chartMode === 'min', run: stock('min') },
+      { label: '五日分时', checked: page === 'stock' && chartMode === 'min5', run: stock('min5') },
+      SEP,
+      { label: '日K线', checked: page === 'stock' && chartMode === 'day', run: stock('day') },
+      { label: '周K线', checked: page === 'stock' && chartMode === 'week', run: stock('week') },
+      { label: '月K线', checked: page === 'stock' && chartMode === 'month', run: stock('month') },
+      { label: '分钟K线（5分）', checked: page === 'stock' && chartMode === '5m', run: stock('5m') },
+      SEP,
+      { label: '个股资料', key: 'F10', run: stock(undefined, 'zhi') },
+      { label: '资金流向', run: stock(undefined, 'zi') },
+      { label: '筹码分布', run: stock(undefined, 'chou') },
+      { label: '分价表', run: stock(undefined, 'jia') },
+      { label: '成交明细', run: stock(undefined, 'bi') },
+      { label: '公告资讯', run: stock(undefined, 'gong') },
+    ]],
+    ['交易', [
+      { label: '买入', key: 'F1', run: () => openTrade('buy') },
+      { label: '卖出', key: 'F2', run: () => openTrade('sell') },
+      { label: '撤单', key: 'F3', run: () => openTrade('cancel') },
+      { label: '查询', key: 'F4', run: () => openTrade('funds') },
+      SEP,
+      { label: '身份中心', run: win('role') },
+      { label: '衍生品', run: win('deriv', 'fut') },
+      { label: '融资融券', run: win('deriv', 'margin') },
+      { label: '大宗交易', run: win('deriv', 'block') },
+      { label: '基金申赎', run: win('fund') },
+      { label: '做市台', run: win('mm') },
+      { label: '量化策略', run: win('quant') },
+      { label: '配资', run: win('funding') },
+      SEP,
+      { label: '账户总览', run: win('portfolio') },
+    ]],
+    ['智能', [
+      { label: '新手引导', run: win('review', 'guide') },
+      { label: '每日复盘', run: win('review', 'debrief') },
+      { label: '白话词典', run: win('review', 'glossary') },
+      { label: '短线精灵', run: win('shortline') },
+    ]],
+    ['工具', [
+      { label: status?.paused ? '继续' : '暂停', run: () => ctl(status?.paused ? 'resume' : 'pause') },
+      SEP,
+      ...[1, 5, 20, 60].map((v) => ({ label: `${v}× 速度`, checked: speed === v, run: () => ctl('speed', v) } as Item)),
+      SEP,
+      { label: '跳过竞价（直接 9:30 开盘）', run: () => ctl('jump_open') },
+      { label: '跑到收盘', run: () => ctl('run_to_close') },
+      { label: '下一交易日', run: () => ctl('next_day') },
+      SEP,
+      { label: '重置账户…', run: reset },
+    ]],
+    ['帮助', [
+      { label: '交易规则', run: win('review', 'rules') },
+      { label: '快捷键', run: win('help', 'keys') },
+      SEP,
+      { label: '关于模拟炒股', run: win('help', 'about') },
+    ]],
+  ]
+
+  const role = workbench?.role
+  const breaches = workbench?.compliance.breach_count ?? 0
+  const equity = workbench?.derivatives.net_equity ?? account?.equity ?? null
+  const pnl = account ? (equity ?? account.equity) - account.initial : 0
+
+  return (
+    <div className="menubar" ref={barRef}>
+      <div className="mb-logo"><span className="mb-mark">模</span>模拟炒股</div>
+      {MENUS.map(([title, items]) => (
+        <div key={title} className="mb-menu">
+          <button
+            className={`mb-t ${open === title ? 'on' : ''}`}
+            onMouseDown={(e) => { e.preventDefault(); setOpen(open === title ? null : title) }}
+            onMouseEnter={() => { if (open && open !== title) setOpen(title) }}
+          >
+            {title}
+          </button>
+          {open === title && (
+            <div className="mb-drop" role="menu">
+              {items.map((it, i) => ('sep' in it
+                ? <div key={i} className="mb-sep" />
+                : (
+                  <button
+                    key={i}
+                    role="menuitem"
+                    className="mb-item"
+                    disabled={it.disabled}
+                    onClick={() => { setOpen(null); it.run() }}
+                  >
+                    <span className="mb-chk">{it.checked ? '✓' : ''}</span>
+                    <span className="mb-lbl">{it.label}</span>
+                    <span className="mb-key">{it.key ?? ''}</span>
+                  </button>
+                )))}
+            </div>
+          )}
+        </div>
+      ))}
+      <div className="mb-fill" />
+      <button className="mb-role" onClick={() => openWin('role')} title="身份中心：切换身份与资金规模">
+        <span className="mb-role-dot" style={{ background: role?.accent || '#E4393C' }} />
+        <span>{role?.short ?? '—'}</span>
+        <span className="mb-role-cap num">{role?.tier_info?.label ?? ''}</span>
+        {breaches > 0 && <span className="mb-badge num" title="合规预警">{breaches}</span>}
+      </button>
+      <button className="mb-asset" onClick={() => openWin('portfolio')} title="账户总览">
+        <span className="mb-k">总资产</span>
+        <b className="num">{equity === null ? '--' : fmt.cash(equity)}</b>
+        <span className={`num ${pnl > 0 ? 'up' : pnl < 0 ? 'down' : ''}`}>{account ? `${pnl >= 0 ? '+' : ''}${fmt.cash(pnl)}` : ''}</span>
+      </button>
+      <div className="mb-clock num" title={status?.session_regime_cn ?? ''}>
+        <span>{status?.date ?? '----'}</span>
+        <span>{status ? weekShort(status.date) : ''}</span>
+        <b>{status?.time ?? '--:--:--'}</b>
+        <span className={`mb-phase ph-${(status?.phase ?? '').toLowerCase()}`}>{status?.phase_cn ?? ''}</span>
+      </div>
+      <div className="mb-speed">
+        <button className={`sp-b ${status?.paused ? 'on' : ''}`} onClick={() => ctl(status?.paused ? 'resume' : 'pause')} title={status?.paused ? '继续' : '暂停'}>
+          {status?.paused ? '▶' : '❚❚'}
+        </button>
+        {[1, 5, 20, 60].map((v) => (
+          <button key={v} className={`sp-b num ${speed === v && !status?.paused ? 'on' : ''}`} onClick={() => ctl('speed', v)}>{v}×</button>
+        ))}
+      </div>
+    </div>
+  )
+}

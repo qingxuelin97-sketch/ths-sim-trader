@@ -165,6 +165,7 @@ class WholeMarket:
         self.x = np.zeros(N)
         self.open_plan = self.pc.copy()
         self.sealed = np.zeros(N, dtype=np.int8)
+        self.last_qty = np.zeros(N, dtype=np.int32)     # 现手 (lots) of the latest print
         self.mp = np.full((N, 241), np.nan, dtype=np.float32)
         self.mv = np.zeros((N, 241), dtype=np.float32)
         self.opened = False
@@ -283,6 +284,10 @@ class WholeMarket:
         self.sealed = np.where(rows, sealed, self.sealed)
         self.vol += dv
         self.amt += dv * self.last
+        # 现手: the step's volume split into prints of ~¥50k (ASSUMPTION on the typical trade size)
+        n_tr = np.maximum(1.0, dv * self.last / 50_000.0)
+        lq = np.maximum(1.0, np.round(dv / n_tr / 100.0 * rng.uniform(0.4, 1.8, self.N)))
+        self.last_qty = np.where(rows & (dv > 0), lq, self.last_qty).astype(np.int32)
         self.high = np.where(rows, np.fmax(self.high, self.last), self.high)
         self.low = np.where(rows, np.fmin(self.low, self.last), self.low)
         mi = R.minute_index(t_new)
