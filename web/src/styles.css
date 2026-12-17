@@ -599,3 +599,22 @@ input, select { font: inherit; color: inherit; }
   .h-metric, .s-metric { width: 84px; }
   .pill { min-width: 72px; font-size: 14.5px; height: 28px; line-height: 28px; }
 }
+
+.boot-ov {
+  position: fixed; inset: 0; z-index: 9999; display: flex; align-items: center; justify-content: center;
+  background: rgba(244, 245, 247, 0.92); backdrop-filter: blur(4px); padding: 20px;
+}
+.boot-card {
+  width: min(420px, 100%); background: #fff; border-radius: 14px; padding: 24px 22px;
+  box-shadow: 0 12px 36px rgba(15, 23, 42, 0.12); border: 1px solid #e6e8ec; text-align: center;
+}
+.boot-title { font-size: 16px; font-weight: 700; color: #1a1d24; margin-bottom: 10px; }
+.boot-stage { font-size: 13.5px; color: #4b5563; margin-bottom: 14px; min-height: 20px; }
+.boot-bar { height: 7px; border-radius: 999px; background: #edf0f5; overflow: hidden; margin-bottom: 12px; }
+.boot-bar i { display: block; height: 100%; background: linear-gradient(90deg, #e53935, #ff6f43); transition: width 0.25s ease; }
+.boot-note { font-size: 12px; color: #8b95a5; line-height: 1.5; }
+.boot-retry {
+  margin-top: 14px; padding: 8px 18px; border-radius: 8px; border: none;
+  background: #e53935; color: #fff; font-size: 13px; font-weight: 600; cursor: pointer;
+}
+

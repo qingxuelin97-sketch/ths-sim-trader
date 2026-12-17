@@ -1,0 +1,375 @@
+/* Web Worker: runs the real pure-Python simcore engine inside Pyodide (WebAssembly) for static hosting (GitHub Pages). */
+
+const PYODIDE_CDNS = [
+  'https://cdn.jsdelivr.net/pyodide/v0.27.5/full/',
+  'https://fastly.jsdelivr.net/pyodide/v0.27.5/full/',
+  'https://gcore.jsdelivr.net/pyodide/v0.27.5/full/',
+];
+
+let pyodide = null;
+let ready = false;
+let subSymbol = '';
+let tickTimer = null;
+let lastPerf = 0;
+let lastPush = 0;
+let lastSave = 0;
+let tickFn = null;
+let makeFrameFn = null;
+let handleRpcFn = null;
+let exportStateFn = null;
+
+function postBoot(stage, pct) {
+  self.postMessage({ type: 'boot', stage, pct });
+}
+
+function loadPyodideScript() {
+  let lastErr = null;
+  for (const base of PYODIDE_CDNS) {
+    try {
+      importScripts(base + 'pyodide.js');
+      return base;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error('无法加载 Pyodide 运行环境');
+}
+
+const BRIDGE_PY = `
+import json
+import math
+import random
+from pathlib import Path
+from simcore import rules as R
+from simcore import views as V
+from simcore import chips as CH
+from simcore import evidence as ev
+from simcore.engine import SimEngine
+from simcore.retail import RetailPopulation
+from simcore.agents import HotMoney, Institution, QuantAlpha, QuantMM, UserAgent, lot_of, round_lots
+from simcore.holders import build_holders, classify
+
+# Scale retail account count for crisp browser WASM boot (~1-2s) while preserving exact total cash/shares/order-size math.
+_ORIG_BUILD_AGENTS = SimEngine._build_agents
+
+def _web_build_agents(self, m):
+    spec = m.spec
+    rng = random.Random(self.rng.random())
+    P = m.prev_close / 100.0
+    A = spec.adv_shares * P
+    V_sh = spec.adv_shares
+    g = max(1.0, A / 15e8)
+    sR, sQ, sI, sH = ev.TURNOVER_SHARE_TARGET[spec.style]
+    if not spec.hot:
+        sR += sH * 0.75
+        sH *= 0.25
+    lot = lot_of(spec.board)
+    m.agents = []
+    n_orig = int(min(40000, max(2000, 5 * sR * A / (g * 0.72 * 82_000.0))))
+    n_r = min(n_orig, 3000)
+    bal_scale = n_orig / max(1, n_r)
+    dist = CH.build(spec.history, spec.float_shares, spec.board) if spec.history else None
+    m.chips0 = dist
+    retail = RetailPopulation("R", m, random.Random(rng.random()), n_r, g, sR * A, dist)
+    if bal_scale > 1.01:
+        for i in range(n_r):
+            retail.cash[i] *= bal_scale
+            if retail.old[i] > 0:
+                retail.old[i] = max(lot, round_lots(spec.board, retail.old[i] * bal_scale))
+            if retail.debt[i] > 0:
+                retail.debt[i] *= bal_scale
+        retail._build_triggers(m)
+    m.agents.append(retail)
+    vpm = V_sh / 240.0
+    n_trades = A / (g * 60_000.0)
+    sig_trade_c = spec.sigma_d * m.prev_close / math.sqrt(max(100.0, n_trades))
+    h0 = max(0.5, 0.9 * sig_trade_c)
+    n_mm = {"large": 4, "mid": 3, "small": 2}[spec.style]
+    for k in range(n_mm):
+        base_inv = max(lot, round_lots(spec.board, 0.6 * sQ * V_sh / n_mm))
+        tick_frac = 1.0 / max(1.0, sig_trade_c)
+        touch = max(lot, round_lots(spec.board, vpm * (0.10 + 0.35 * min(1.0, tick_frac)) * 2.0 / n_mm))
+        m.agents.append(QuantMM(f"Q{k + 1}.{spec.code}", m, random.Random(rng.random()), base_inv,
+                                base_inv * P * 3.0, touch, h0))
+    for k in range(2):
+        base_inv = max(lot, round_lots(spec.board, 0.1 * sQ * V_sh))
+        m.agents.append(QuantAlpha(f"Q{8 + k}.{spec.code}", m, random.Random(rng.random()), base_inv, base_inv * P * 1.5,
+                                   max(lot, round_lots(spec.board, 0.06 * vpm)), 0.6))
+    n_i = {"large": 12, "mid": 6, "small": 3}[spec.style]
+    hold = max(lot, round_lots(spec.board, 20 * sI * V_sh / n_i))
+    for k in range(n_i):
+        m.agents.append(Institution(f"I{k + 1}.{spec.code}", m, random.Random(rng.random()), hold, hold * P * 1.0))
+    float_cap = spec.float_shares * P
+    n_h = 3 if spec.hot else 1
+    m.hot_today = False
+    m.hot_late_entry = False
+    for k in range(n_h):
+        cash = min(2e8, max(2e7, 0.005 * float_cap)) * rng.uniform(0.6, 1.4)
+        m.agents.append(HotMoney(f"H{k + 1}.{spec.code}", m, random.Random(rng.random()), cash))
+    m.agents.extend(build_holders(m, random.Random(rng.random()), dist))
+    ua = UserAgent(self.user, self._on_user_event)
+    m.agents.append(ua)
+    self.user_agents[m.sym] = ua
+    inst_pct = sum(c["pct"] for c in classify(spec) if c["kind"] == "inst")
+    inst_scale = {"large": 1.0, "mid": 0.8, "small": 0.4}[spec.style] * (0.6 if inst_pct < 2.0 else 1.0)
+    m.calib = {"g": g, "n_retail": n_r, "h0_c": h0, "shares_target": (sR, sQ, sI, sH),
+               "n_inst": n_i, "n_hot": n_h, "inst_scale": inst_scale, "inst_top10_pct": round(inst_pct, 2)}
+
+SimEngine._build_agents = _web_build_agents
+
+_STATE_PATH = Path("/tmp/ths_sim_v2_state.json")
+_eng = None
+
+def init_engine(saved_json=None):
+    global _eng
+    if saved_json:
+        try:
+            _STATE_PATH.write_text(saved_json, encoding="utf-8")
+            _eng = SimEngine(state_file=_STATE_PATH, load_state=True)
+            return True
+        except Exception:
+            pass
+    _eng = SimEngine(state_file=_STATE_PATH, load_state=False)
+    return True
+
+def export_state():
+    if _eng is None:
+        return None
+    _eng.save()
+    return _STATE_PATH.read_text(encoding="utf-8") if _STATE_PATH.exists() else None
+
+def _sym(raw):
+    s = R.normalize_symbol(raw)
+    if s not in _eng.markets:
+        raise ValueError("该股票不在模拟股票池中")
+    return s
+
+def tick(dt):
+    _eng.tick_realtime(float(dt))
+
+def make_frame(sym):
+    s = sym if (sym and sym in _eng.markets) else next(iter(_eng.markets))
+    msg = {
+        "type": "frame",
+        "status": V.status(_eng),
+        "quote": V.quote(_eng, s, 10),
+        "ticks": V.ticks(_eng, s, 30),
+        "minute_tail": V.minute(_eng, s)["points"][-3:],
+        "account": V.account(_eng),
+        "list": V.stock_list(_eng),
+        "events": list(_eng.user_events)[-10:],
+    }
+    return json.dumps(msg, ensure_ascii=False)
+
+def handle_rpc(method, args_json):
+    global _eng
+    a = json.loads(args_json) if args_json else {}
+    try:
+        if method == "status":
+            res = V.status(_eng)
+        elif method == "stocks":
+            res = V.stock_list(_eng)
+        elif method == "quote":
+            res = V.quote(_eng, _sym(a["s"]), 5)
+        elif method == "book":
+            res = V.book_l2(_eng, _sym(a["s"]))
+        elif method == "ticks":
+            res = V.ticks(_eng, _sym(a["s"]), max(1, min(1000, int(a.get("n", 120)))))
+        elif method == "minute":
+            res = V.minute(_eng, _sym(a["s"]))
+        elif method == "minute5":
+            res = V.minute5(_eng, _sym(a["s"]))
+        elif method == "kline":
+            period = a.get("period", "day")
+            if period not in ("day", "week", "month"):
+                raise ValueError("period 只能是 day / week / month")
+            res = V.kline(_eng, _sym(a["s"]), max(10, min(1000, int(a.get("limit", 300)))), period)
+        elif method == "flow":
+            res = V.flow(_eng, _sym(a["s"]))
+        elif method == "chips":
+            res = V.chips(_eng, _sym(a["s"]))
+        elif method == "profile":
+            res = V.profile(_eng, _sym(a["s"]))
+        elif method == "news":
+            sym = _sym(a["symbol"]) if a.get("symbol") else None
+            res = V.news(_eng, sym)
+        elif method == "regulation":
+            res = V.regulation(_eng)
+        elif method == "account":
+            res = V.account(_eng)
+        elif method == "orders":
+            res = V.orders(_eng, today_only=not bool(a.get("all", False)))
+        elif method == "fills":
+            res = list(reversed(_eng.user_fills[-300:]))
+        elif method == "order":
+            r = _eng.place_order(a["symbol"], a["side"], a.get("type", "LIMIT"), a.get("price"), int(a["qty"]))
+            if not r.get("ok"):
+                return json.dumps({"ok": False, "err": r.get("err", "委托失败")}, ensure_ascii=False)
+            res = r
+        elif method == "cancel":
+            r = _eng.cancel_order(int(a["oid"]))
+            if not r.get("ok"):
+                return json.dumps({"ok": False, "err": r.get("err", "撤单失败")}, ensure_ascii=False)
+            res = r
+        elif method == "cancel_all":
+            sym = a.get("symbol")
+            n = 0
+            for o in list(_eng.user_orders.values()):
+                if o["status"] in ("已报", "部成", "暂存") and (sym is None or o["symbol"] == sym):
+                    if _eng.cancel_order(o["oid"]).get("ok"):
+                        n += 1
+            res = {"ok": True, "cancelled": n}
+        elif method == "control":
+            act = a["action"]
+            val = a.get("value")
+            if act == "pause":
+                _eng.paused = True
+            elif act == "resume":
+                _eng.paused = False
+            elif act == "speed":
+                _eng.speed = max(0.25, min(60.0, float(val or 1.0)))
+            elif act == "next_day":
+                _eng.next_day()
+            elif act == "run_to_close":
+                _eng.run_until(R.DAY_END)
+            elif act == "auto_next_day":
+                _eng.auto_next_day = bool(val)
+            elif act == "reset_account":
+                _eng.reset()
+                _eng = SimEngine(state_file=_STATE_PATH, load_state=False)
+            else:
+                raise ValueError("未知操作")
+            res = V.status(_eng)
+        else:
+            raise ValueError(f"未知接口: {method}")
+        return json.dumps({"ok": True, "data": res}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"ok": False, "err": str(exc)}, ensure_ascii=False)
+`;
+
+async function boot(savedState) {
+  try {
+    postBoot('正在下载 A 股行情快照与模拟内核…', 15);
+    const bundleUrl = new URL('./sim-bundle.json', self.location.href).href;
+    const bundlePromise = fetch(bundleUrl).then((r) => {
+      if (!r.ok) throw new Error(`加载模拟数据包失败 (HTTP ${r.status})`);
+      return r.json();
+    });
+
+    postBoot('正在加载 Python (WebAssembly) 运行环境…', 35);
+    const cdnBase = loadPyodideScript();
+    const [py, bundle] = await Promise.all([
+      self.loadPyodide({ indexURL: cdnBase }),
+      bundlePromise,
+    ]);
+    pyodide = py;
+
+    postBoot('正在挂载历史行情、十大股东快照与撮合引擎…', 65);
+    for (const [relPath, content] of Object.entries(bundle.files)) {
+      const full = '/app/' + relPath;
+      const dir = full.slice(0, full.lastIndexOf('/'));
+      pyodide.FS.mkdirTree(dir);
+      pyodide.FS.writeFile(full, content, { encoding: 'utf8' });
+    }
+    pyodide.runPython('import sys; sys.path.insert(0, "/app")');
+
+    postBoot('正在初始化 12 只股票限价订单簿与对手盘…', 85);
+    pyodide.runPython(BRIDGE_PY);
+    const initFn = pyodide.globals.get('init_engine');
+    initFn(savedState || null);
+    initFn.destroy?.();
+    tickFn = pyodide.globals.get('tick');
+    makeFrameFn = pyodide.globals.get('make_frame');
+    handleRpcFn = pyodide.globals.get('handle_rpc');
+    exportStateFn = pyodide.globals.get('export_state');
+
+    ready = true;
+    postBoot('模拟撮合引擎已就绪', 100);
+    self.postMessage({ type: 'ready' });
+    pushFrame();
+    startLoop();
+  } catch (err) {
+    self.postMessage({ type: 'boot_error', message: String(err?.message || err) });
+  }
+}
+
+function pushFrame() {
+  if (!ready || !makeFrameFn) return;
+  try {
+    const txt = makeFrameFn(subSymbol || '');
+    self.postMessage({ type: 'frame', data: JSON.parse(txt) });
+  } catch (e) {
+    // ignore transient frame error
+  }
+}
+
+function persistState() {
+  if (!ready || !exportStateFn) return;
+  try {
+    const txt = exportStateFn();
+    if (txt) self.postMessage({ type: 'save_state', state: txt });
+  } catch (e) {
+    // ignore
+  }
+}
+
+function startLoop() {
+  if (tickTimer !== null) clearInterval(tickTimer);
+  lastPerf = performance.now();
+  lastPush = lastPerf;
+  lastSave = lastPerf;
+  tickTimer = setInterval(() => {
+    if (!ready || !tickFn) return;
+    const now = performance.now();
+    const dt = Math.min(1.0, Math.max(0.0, (now - lastPerf) / 1000.0));
+    lastPerf = now;
+    try {
+      tickFn(dt);
+    } catch (e) {
+      // keep ticking
+    }
+    if (now - lastPush >= 500) {
+      lastPush = now;
+      pushFrame();
+    }
+    if (now - lastSave >= 15000) {
+      lastSave = now;
+      persistState();
+    }
+  }, 140);
+}
+
+self.onmessage = async (ev) => {
+  const msg = ev.data || {};
+  if (msg.type === 'boot') {
+    await boot(msg.savedState || null);
+    return;
+  }
+  if (msg.type === 'sub') {
+    subSymbol = msg.symbol || '';
+    if (ready) pushFrame();
+    return;
+  }
+  if (msg.type === 'rpc') {
+    const { id, method, args } = msg;
+    if (!ready || !handleRpcFn) {
+      self.postMessage({ type: 'rpc_res', id, ok: false, err: '引擎仍在启动中，请稍候…' });
+      return;
+    }
+    try {
+      const raw = handleRpcFn(method, JSON.stringify(args || {}));
+      const parsed = JSON.parse(raw);
+      self.postMessage({ type: 'rpc_res', id, ok: parsed.ok, data: parsed.data, err: parsed.err });
+      if (method === 'order' || method === 'cancel' || method === 'cancel_all' || method === 'control') {
+        pushFrame();
+        if (method === 'control' && args?.action === 'reset_account') {
+          self.postMessage({ type: 'clear_state' });
+        } else if (method === 'control' && (args?.action === 'next_day' || args?.action === 'run_to_close')) {
+          persistState();
+        }
+      }
+    } catch (e) {
+      self.postMessage({ type: 'rpc_res', id, ok: false, err: String(e?.message || e) });
+    }
+  }
+};

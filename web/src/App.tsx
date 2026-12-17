@@ -10,11 +10,31 @@ import { NewsPage } from './pages/News'
 import { StockPage } from './pages/Stock'
 import { TradePage } from './pages/Trade'
 import type { Nav, NewsTab, TradeTab } from './pages/nav'
+import { workerBridge } from './workerClient'
+import type { BootState } from './workerClient'
+
+function BootOverlay() {
+  const [b, setB] = useState<BootState>(() => workerBridge.bootState)
+  useEffect(() => workerBridge.onBoot(setB), [])
+  if (!b.staticMode || b.ready) return null
+  return (
+    <div className="boot-ov" role="status" aria-live="polite">
+      <div className="boot-card">
+        <div className="boot-title">THS-Sim v2 · 浏览器内实时撮合引擎</div>
+        <div className="boot-stage">{b.error ? `启动失败：${b.error}` : b.stage}</div>
+        <div className="boot-bar"><i style={{ width: `${Math.min(100, Math.max(5, b.pct))}%` }} /></div>
+        <div className="boot-note">首次打开需加载 Python (WebAssembly) 撮合内核与真实 A 股历史数据，约需 5–10 秒，后续秒开。</div>
+        {b.error && <button className="boot-retry" onClick={() => window.location.reload()}>刷新重试</button>}
+      </div>
+    </div>
+  )
+}
 
 export default function App() {
   return (
     <SimProvider>
       <Shell />
+      <BootOverlay />
     </SimProvider>
   )
 }

@@ -2,6 +2,7 @@ import type {
   Account, Bar, Chips, FillRec, Flow, Frame, ListRow, Minute, Minute5, NewsItem, OrderRec, Profile, Quote,
   Regulation, Status, Tick,
 } from './types'
+import { isStaticBrowserMode, workerBridge } from './workerClient'
 
 async function j<T>(url: string, init?: RequestInit): Promise<T> {
   const r = await fetch(url, init)
@@ -20,32 +21,40 @@ const post = <T,>(url: string, body: unknown) =>
 export type Period = 'day' | 'week' | 'month'
 export type OrderType = 'LIMIT' | 'CP_BEST' | 'OWN_BEST' | 'IOC' | 'B5_IOC' | 'B5_TL' | 'FOK'
 
+const staticMode = isStaticBrowserMode()
+
 export const api = {
-  status: () => j<Status>('/api/status'),
-  stocks: () => j<ListRow[]>('/api/stocks'),
-  quote: (s: string) => j<Quote>(`/api/quote/${s}`),
-  book: (s: string) => j<Quote>(`/api/book/${s}`),
-  ticks: (s: string, n = 120) => j<Tick[]>(`/api/ticks/${s}?n=${n}`),
-  minute: (s: string) => j<Minute>(`/api/minute/${s}`),
-  minute5: (s: string) => j<Minute5>(`/api/minute5/${s}`),
-  kline: (s: string, period: Period = 'day', limit = 300) => j<Bar[]>(`/api/kline/${s}?period=${period}&limit=${limit}`),
-  flow: (s: string) => j<Flow>(`/api/flow/${s}`),
-  chips: (s: string) => j<Chips>(`/api/chips/${s}`),
-  profile: (s: string) => j<Profile>(`/api/profile/${s}`),
-  news: (symbol?: string) => j<NewsItem[]>(symbol ? `/api/news?symbol=${symbol}` : '/api/news'),
-  regulation: () => j<Regulation>('/api/regulation'),
-  account: () => j<Account>('/api/account'),
-  orders: (all = false) => j<OrderRec[]>(all ? '/api/orders?all=true' : '/api/orders'),
-  fills: () => j<FillRec[]>('/api/fills'),
+  status: () => (staticMode ? workerBridge.rpc<Status>('status') : j<Status>('/api/status')),
+  stocks: () => (staticMode ? workerBridge.rpc<ListRow[]>('stocks') : j<ListRow[]>('/api/stocks')),
+  quote: (s: string) => (staticMode ? workerBridge.rpc<Quote>('quote', { s }) : j<Quote>(`/api/quote/${s}`)),
+  book: (s: string) => (staticMode ? workerBridge.rpc<Quote>('book', { s }) : j<Quote>(`/api/book/${s}`)),
+  ticks: (s: string, n = 120) => (staticMode ? workerBridge.rpc<Tick[]>('ticks', { s, n }) : j<Tick[]>(`/api/ticks/${s}?n=${n}`)),
+  minute: (s: string) => (staticMode ? workerBridge.rpc<Minute>('minute', { s }) : j<Minute>(`/api/minute/${s}`)),
+  minute5: (s: string) => (staticMode ? workerBridge.rpc<Minute5>('minute5', { s }) : j<Minute5>(`/api/minute5/${s}`)),
+  kline: (s: string, period: Period = 'day', limit = 300) =>
+    staticMode ? workerBridge.rpc<Bar[]>('kline', { s, period, limit }) : j<Bar[]>(`/api/kline/${s}?period=${period}&limit=${limit}`),
+  flow: (s: string) => (staticMode ? workerBridge.rpc<Flow>('flow', { s }) : j<Flow>(`/api/flow/${s}`)),
+  chips: (s: string) => (staticMode ? workerBridge.rpc<Chips>('chips', { s }) : j<Chips>(`/api/chips/${s}`)),
+  profile: (s: string) => (staticMode ? workerBridge.rpc<Profile>('profile', { s }) : j<Profile>(`/api/profile/${s}`)),
+  news: (symbol?: string) =>
+    staticMode ? workerBridge.rpc<NewsItem[]>('news', { symbol: symbol ?? null }) : j<NewsItem[]>(symbol ? `/api/news?symbol=${symbol}` : '/api/news'),
+  regulation: () => (staticMode ? workerBridge.rpc<Regulation>('regulation') : j<Regulation>('/api/regulation')),
+  account: () => (staticMode ? workerBridge.rpc<Account>('account') : j<Account>('/api/account')),
+  orders: (all = false) => (staticMode ? workerBridge.rpc<OrderRec[]>('orders', { all }) : j<OrderRec[]>(all ? '/api/orders?all=true' : '/api/orders')),
+  fills: () => (staticMode ? workerBridge.rpc<FillRec[]>('fills') : j<FillRec[]>('/api/fills')),
   order: (body: { symbol: string; side: 'BUY' | 'SELL'; type: OrderType; price: number | null; qty: number }) =>
-    post<{ ok: boolean; order: OrderRec }>('/api/order', body),
-  cancel: (oid: number) => post<{ ok: boolean; order?: OrderRec }>('/api/cancel', { oid }),
-  cancelAll: (symbol?: string | null) => post<{ ok: boolean; cancelled: number }>('/api/cancel_all', { symbol: symbol ?? null }),
+    staticMode ? workerBridge.rpc<{ ok: boolean; order: OrderRec }>('order', body) : post<{ ok: boolean; order: OrderRec }>('/api/order', body),
+  cancel: (oid: number) => (staticMode ? workerBridge.rpc<{ ok: boolean; order?: OrderRec }>('cancel', { oid }) : post<{ ok: boolean; order?: OrderRec }>('/api/cancel', { oid })),
+  cancelAll: (symbol?: string | null) =>
+    staticMode ? workerBridge.rpc<{ ok: boolean; cancelled: number }>('cancel_all', { symbol: symbol ?? null }) : post<{ ok: boolean; cancelled: number }>('/api/cancel_all', { symbol: symbol ?? null }),
   control: (action: string, value?: number | boolean) =>
-    post<Status>('/api/control', { action, value: value === undefined ? null : value }),
+    staticMode
+      ? workerBridge.rpc<Status>('control', { action, value: value === undefined ? null : value })
+      : post<Status>('/api/control', { action, value: value === undefined ? null : value }),
 }
 
 export function openSocket(onFrame: (m: Frame) => void, onState: (ok: boolean) => void): { sub: (s: string) => void; close: () => void } {
+  if (staticMode) return workerBridge.openSocket(onFrame, onState)
   let ws: WebSocket | null = null
   let symbol = ''
   let closed = false

@@ -7,7 +7,7 @@ const WS = API.replace(/^http/, 'ws')
 
 export default defineConfig({
   plugins: [react()],
-  base: '/',
+  base: './',
   build: { outDir: '../simcore/static', emptyOutDir: true, chunkSizeWarningLimit: 900 },
   server: {
     port: 5174,
