@@ -8,7 +8,12 @@ import type {
 
 export type ToastKind = 'buy' | 'sell' | 'ok' | 'info' | 'warn' | 'error'
 export interface Toast { id: number; kind: ToastKind; title: string; text?: string }
-export type RightTab = 'trade' | 'role' | 'deriv' | 'funding' | 'guide'
+
+/** 5 top-level primary categories (五大主栏目) */
+export type PrimaryNav = 'portfolio' | 'markets' | 'trade' | 'pro' | 'review'
+export type PortfolioSub = 'holdings' | 'orders' | 'fills' | 'nonspot'
+export type ProSub = 'role' | 'quant' | 'deriv' | 'funding'
+export type ReviewSub = 'debrief' | 'guide' | 'glossary'
 
 export interface Sim {
   status: Status | null
@@ -29,15 +34,23 @@ export interface Sim {
   navOrder: MutableRefObject<string[]>
   theme: ThemeName
   palette: ColorPalette
-  rightTab: RightTab
+  nav: PrimaryNav
+  portfolioSub: PortfolioSub
+  proSub: ProSub
+  reviewSub: ReviewSub
   draftPrice: number | null
   draftSide: 'BUY' | 'SELL'
+  draftQty: number | null
   roleHallOpen: boolean
   setSym: (s: string) => void
   setTheme: (t: ThemeName) => void
   setPalette: (p: ColorPalette) => void
-  setRightTab: (t: RightTab) => void
-  setDraftOrder: (price: number | null, side?: 'BUY' | 'SELL') => void
+  setNav: (n: PrimaryNav) => void
+  setPortfolioSub: (s: PortfolioSub) => void
+  setProSub: (s: ProSub) => void
+  setReviewSub: (s: ReviewSub) => void
+  openTradeFor: (symbol: string, side?: 'BUY' | 'SELL', price?: number | null, qty?: number | null) => void
+  setDraftOrder: (price: number | null, side?: 'BUY' | 'SELL', qty?: number | null) => void
   setRoleHallOpen: (open: boolean) => void
   ctl: (action: string, value?: number | boolean) => Promise<void>
   refreshTrading: () => void
@@ -84,9 +97,16 @@ export function SimProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([])
   const [theme, setThemeState] = useState<ThemeName>(() => (localStorage.getItem(LS_THEME) === 'ivory' ? 'ivory' : 'obsidian'))
   const [palette, setPaletteState] = useState<ColorPalette>(() => (localStorage.getItem(LS_PALETTE) === 'us' ? 'us' : 'cn'))
-  const [rightTab, setRightTab] = useState<RightTab>('trade')
+
+  // Clean 2-level navigation (Primary Category -> Sub-Category)
+  const [nav, setNav] = useState<PrimaryNav>('portfolio')
+  const [portfolioSub, setPortfolioSub] = useState<PortfolioSub>('holdings')
+  const [proSub, setProSub] = useState<ProSub>('role')
+  const [reviewSub, setReviewSub] = useState<ReviewSub>('debrief')
+
   const [draftPrice, setDraftPrice] = useState<number | null>(null)
   const [draftSide, setDraftSide] = useState<'BUY' | 'SELL'>('BUY')
+  const [draftQty, setDraftQty] = useState<number | null>(null)
   const [roleHallOpen, setRoleHallOpen] = useState(false)
 
   const sock = useRef<ReturnType<typeof openSocket> | null>(null)
@@ -97,12 +117,11 @@ export function SimProvider({ children }: { children: ReactNode }) {
   const orderState = useRef<Map<number, string>>(new Map())
   const navOrder = useRef<string[]>([])
 
-  // Apply theme & palette attributes to <html> and repaint canvas charts immediately
   useEffect(() => {
     document.documentElement.dataset.theme = theme
     document.documentElement.dataset.palette = palette
     const meta = document.querySelector('meta[name="theme-color"]')
-    if (meta) meta.setAttribute('content', theme === 'ivory' ? '#f3f2ee' : '#0b0e14')
+    if (meta) meta.setAttribute('content', theme === 'ivory' ? '#f6f7f9' : '#090c12')
     localStorage.setItem(LS_THEME, theme)
     localStorage.setItem(LS_PALETTE, palette)
     syncChartTheme()
@@ -111,7 +130,7 @@ export function SimProvider({ children }: { children: ReactNode }) {
   const toast = useCallback((kind: ToastKind, title: string, text?: string) => {
     const id = Date.now() + Math.random()
     setToasts((t) => [...t.slice(-3), { id, kind, title, text }])
-    window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === 'error' || kind === 'warn' ? 7500 : 4500)
+    window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === 'error' || kind === 'warn' ? 7500 : 4200)
   }, [])
   const dismiss = useCallback((id: number) => setToasts((t) => t.filter((x) => x.id !== id)), [])
 
@@ -203,7 +222,6 @@ export function SimProvider({ children }: { children: ReactNode }) {
     if (!sym) return
     localStorage.setItem(LS_SYM, sym)
     sock.current?.sub(sym)
-    setDraftPrice(null)
     setQuote((q) => (q && q.symbol === sym ? q : null))
     setTicks([])
     setMinute((m) => (m && m.symbol === sym ? m : null))
@@ -231,14 +249,29 @@ export function SimProvider({ children }: { children: ReactNode }) {
     localStorage.setItem(LS_WATCH, JSON.stringify(watch))
   }, [watch, rows.length])
 
-  const setSym = useCallback((s: string) => setSymState(s), [])
+  const setSym = useCallback((s: string) => {
+    setDraftPrice(null)
+    setDraftQty(null)
+    setSymState(s)
+  }, [])
+
   const setTheme = useCallback((t: ThemeName) => setThemeState(t), [])
   const setPalette = useCallback((p: ColorPalette) => setPaletteState(p), [])
-  const setDraftOrder = useCallback((price: number | null, side?: 'BUY' | 'SELL') => {
+
+  const setDraftOrder = useCallback((price: number | null, side?: 'BUY' | 'SELL', qty?: number | null) => {
     setDraftPrice(price)
     if (side) setDraftSide(side)
-    setRightTab('trade')
+    if (qty !== undefined) setDraftQty(qty)
   }, [])
+
+  const openTradeFor = useCallback((symbol: string, side: 'BUY' | 'SELL' = 'BUY', price: number | null = null, qty: number | null = null) => {
+    setSymState(symbol)
+    setDraftSide(side)
+    setDraftPrice(price)
+    setDraftQty(qty)
+    setNav('trade')
+  }, [])
+
   const toggleWatch = useCallback((s: string) => setWatch((w) => (w.includes(s) ? w.filter((x) => x !== s) : [...w, s])), [])
   const ctl = useCallback(async (action: string, value?: number | boolean) => {
     try {
@@ -259,8 +292,9 @@ export function SimProvider({ children }: { children: ReactNode }) {
 
   const value: Sim = {
     status, rows, rowMap, account, workbench, conn, sym, quote: q, ticks, minute: mn, orders, fills, reg, watch, toasts, navOrder,
-    theme, palette, rightTab, draftPrice, draftSide, roleHallOpen,
-    setSym, setTheme, setPalette, setRightTab, setDraftOrder, setRoleHallOpen,
+    theme, palette, nav, portfolioSub, proSub, reviewSub, draftPrice, draftSide, draftQty, roleHallOpen,
+    setSym, setTheme, setPalette, setNav, setPortfolioSub, setProSub, setReviewSub,
+    openTradeFor, setDraftOrder, setRoleHallOpen,
     ctl, refreshTrading, refreshWorkbench, toast, dismiss, toggleWatch,
   }
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>

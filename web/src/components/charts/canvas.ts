@@ -10,20 +10,20 @@ interface ChartPalette {
 }
 
 const DARK_BASE: Omit<ChartPalette, 'up' | 'down' | 'up2'> = {
-  bg: '#111620',
-  grid: '#1c2434',
-  gridMid: '#2a364d',
-  axis: '#6d7c96',
-  text: '#cfd8ea',
+  bg: '#10151f',
+  grid: '#1a2232',
+  gridMid: '#263248',
+  axis: '#64748b',
+  text: '#e2e8f0',
   flat: '#7b8aa3',
-  line: '#4d94ff',
-  fillTop: 'rgba(77,148,255,0.22)',
-  fillBot: 'rgba(77,148,255,0.01)',
-  avg: '#f0b429',
+  line: '#3b82f6',
+  fillTop: 'rgba(59,130,246,0.22)',
+  fillBot: 'rgba(59,130,246,0.01)',
+  avg: '#f59e0b',
   cross: '#7f92b0',
-  tagBg: '#27344a',
-  ma: ['#cfd8ea', '#e879f9', '#f0b429', '#38bdf8'],
-  blue: '#4d94ff',
+  tagBg: '#1e293b',
+  ma: ['#cbd5e1', '#e879f9', '#f59e0b', '#38bdf8'],
+  blue: '#3b82f6',
 }
 
 const LIGHT_BASE: Omit<ChartPalette, 'up' | 'down' | 'up2'> = {
