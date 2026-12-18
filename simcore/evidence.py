@@ -56,6 +56,10 @@ Sources (short keys used in comments):
   [FENG-2005]     Feng & Seasholes, "Do investor sophistication and trading
                   experience eliminate behavioral biases?", Rev. Finance 9 —
                   disposition effect among Chinese individual investors.
+  [ODEAN-1998]    Odean, "Are investors reluctant to realize their losses?",
+                  J. Finance 53(5) 1775–1798 — US discount-broker accounts
+                  1987–1993 realise gains far more readily than losses
+                  (PGR 0.148 vs PLR 0.098).
   [CAPFLOW]       行业通行资金流向口径（按单笔成交金额）：小单 <4 万元，
                   中单 4–20 万元，大单 20–100 万元，超大单 ≥100 万元。
   [SW-2007]       = [SEASHOLES-2007] (key used in retail.py).

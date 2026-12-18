@@ -365,14 +365,23 @@ class StockMarket:
         return c
 
     def _ret_over(self, seconds: float) -> float:
+        """Log return of the mid over the last `seconds`, measured from the opening print at the earliest
+        during continuous trading: the overnight gap is news already in the price, not an intraday move
+        (otherwise every gap looks like a crash or a squeeze to momentum and herd traders at 09:30)."""
         if not self.mid_hist:
             return 0.0
         t_now, m_now = self.mid_hist[-1]
+        floor_t = R.T_0930 if t_now >= R.T_0930 else -1e18
+        m_first = None
         for t0, m0 in reversed(self.mid_hist):
+            if t0 < floor_t:
+                break
+            m_first = m0
             if t_now - t0 >= seconds:
                 return math.log(m_now / m0) if m0 > 0 else 0.0
-        t0, m0 = self.mid_hist[0]
-        return math.log(m_now / m0) if m0 > 0 else 0.0
+        if m_first is None:
+            return 0.0
+        return math.log(m_now / m_first) if m_first > 0 else 0.0
 
     def volume_over(self, seconds: float) -> int:
         key = ("v", seconds)

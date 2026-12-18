@@ -58,6 +58,15 @@ LARGE_SHARE = 0.08            # accounts with ~8× typical capital: contrarian [
 MARGIN_SHARE = {True: 0.05, False: 0.03}
 MAINTENANCE_RATIO = 1.30      # [MARGIN-RULE]
 CAPITULATE_PER_DAY = 0.02     # holders already past their stop who finally cut (忍痛割肉)
+# Share of each type that actually keeps a stop-loss (ASSUMPTION; no public statistic). A-share retail
+# mostly hold losers (disposition effect [ODEAN-1998] [FENG-2005]); disciplined stops are a short-term-trader habit.
+# With every account of a type keeping a stop, trailing stops piled up just below the previous close
+# after a down day and a small gap at the open set off a cascade to limit-down within a minute.
+SHORT_EXIT_P = 0.45
+SHORT_EXIT_MEAN_SEC = 2400.0
+MORNING_BUY_RATIO = 0.7
+STOP_USE = {T_SHORT: 0.55, T_MOM: 0.35, T_DIP: 0.12, T_T: 0.15, T_HOLD: 0.0,
+            T_SCALP: 0.65, T_SEAL_RUN: 0.65, T_REBOUND: 0.45, T_AMBUSH: 0.25}
 BIAS_TAU_SEC = 1200.0         # persistent distance from consensus draws latent liquidity in
 
 
@@ -110,7 +119,7 @@ class RetailPopulation(Agent):
             scale = 8.0 if big else 1.0
             self.cash[i] = rng.lognormvariate(math.log(60_000.0 * g * scale), 1.0)
             p = RETAIL_TYPES[t]
-            self.stop[i] = rng.uniform(*p["stop"]) if p["stop"] else 0.0
+            self.stop[i] = rng.uniform(*p["stop"]) if (p["stop"] and rng.random() < STOP_USE[t]) else 0.0
             self.take[i] = rng.uniform(*p["take"])
             hold_p = {
                 T_SHORT: 0.50, T_MOM: 0.65, T_DIP: 0.70, T_T: 0.95, T_HOLD: 0.90,
@@ -312,14 +321,36 @@ class RetailPopulation(Agent):
         self.hi_seen = m.prev_close
 
     def _morning_queue(self, m: "StockMarket") -> None:
-        """超短/蹭车/排板抢跑 next-day exits and margin calls (强制平仓) are decided before the open."""
+        """Decided before the open: 超短/蹭车/排板抢跑 next-day exits, overnight buy decisions of short-term
+        traders, and margin calls (强制平仓).
+
+        ASSUMPTION (calibrated with tools/calib_range.py): 45% of yesterday's short-term buys exit today,
+        spread over the morning (mean 40 min); 80% leaving within ~10 minutes queued sells of 24–29% of a
+        small cap's daily volume before 09:30 and drove an opening dump on most days (real first-5-minute
+        volume is 11.7% of the day, buys and sells together).  Short-term traders with cash also decide
+        overnight to buy (≈70% of the exit volume, tilted by the opening gap), so the open is two-sided."""
         rng = self.rng
         P = m.prev_close / 100.0
+        exit_sh = 0
         for typ in (T_SHORT, T_SCALP, T_SEAL_RUN):
             for i in self._by_type[typ]:
-                if self.old[i] > 0 and self.bday[i] == self.day - 1 and rng.random() < 0.8:
+                if self.old[i] > 0 and self.bday[i] == self.day - 1 and rng.random() < SHORT_EXIT_P:
                     kind = "nuclear" if (typ == T_SEAL_RUN and m.open_anchor_c < m.prev_close * 0.99) else "short_exit"
-                    self._schedule(m, R.T_0930 + rng.expovariate(1.0 / (300.0 if kind == "nuclear" else 600.0)), i, kind)
+                    mean = 300.0 if kind == "nuclear" else SHORT_EXIT_MEAN_SEC
+                    self._schedule(m, R.T_0930 + rng.expovariate(1.0 / mean), i, kind)
+                    exit_sh += self.old[i]
+        # overnight buy decisions (mirror of the exits), more when the stock opens up
+        gap = m.open_anchor_c / max(1, m.prev_close) - 1.0
+        want = exit_sh * MORNING_BUY_RATIO * max(0.3, min(1.7, 1.0 + 25.0 * gap))
+        pool = self._by_type[T_SHORT] + self._by_type[T_MOM] + self._by_type[T_SCALP] + self._by_type[T_REBOUND]
+        got, tries = 0.0, 0
+        while got < want and pool and tries < 4 * len(pool):
+            tries += 1
+            i = pool[rng.randrange(len(pool))]
+            if self.old[i] > 0 or self.cash[i] < 5000.0:
+                continue
+            got += self.cash[i] * 0.6 / max(0.01, P * m.fx_rate)
+            self._schedule(m, R.T_0930 + rng.expovariate(1.0 / SHORT_EXIT_MEAN_SEC), i, "mbuy")
         for i in range(self.n):
             if self.margin[i] and self.debt[i] > 0 and self.old[i] > 0:
                 if P * m.fx_rate * self.old[i] / self.debt[i] < MAINTENANCE_RATIO and rng.random() < 0.7:
@@ -369,6 +400,9 @@ class RetailPopulation(Agent):
         lot = lot_of(board)
         while self.react and self.react[0][0] <= m.t:
             _, _, i, kind = heapq.heappop(self.react)
+            if kind == "mbuy":
+                self._morning_buy(m, i)
+                continue
             s = self.old[i] - self.frz[i]
             if s <= 0:
                 continue
@@ -416,6 +450,27 @@ class RetailPopulation(Agent):
                 heapq.heappush(self.expiry, (m.t + 60.0 + rng.expovariate(1.0 / 2400.0), o.oid))
             if kind == "forced" and o is not None:
                 self.margin[i] = 0
+
+    def _morning_buy(self, m: "StockMarket", i: int) -> None:
+        """An overnight buy decision of a short-term trader: at the ask (or one tick under it) with part of
+        the account's free cash."""
+        rng = self.rng
+        board = m.spec.board
+        bid, ask = m.book.best_bid(), m.book.best_ask()
+        if ask is None or m.sealed_up():
+            return
+        px = ask if rng.random() < 0.6 else max(bid or ask - 1, ask - 1)
+        free = self.cash[i] - self.fcash[i] - 6.0
+        p_cny = px / 100.0 * m.fx_rate
+        q = round_lots(board, free * rng.uniform(0.3, 0.8) / max(0.01, p_cny))
+        if q <= 0:
+            return
+        px = clip_price(m, BUY, px)
+        self.activity_log["mbuy"] = self.activity_log.get("mbuy", 0) + 1
+        r = m.submit(self, f"R{i}", "R", BUY, "LIMIT", px, q, "mbuy")
+        o = r.get("order") if r.get("ok") else None
+        if o is not None and o.rem > 0 and o.oid in m.book.orders:
+            heapq.heappush(self.expiry, (m.t + 60.0 + rng.expovariate(1.0 / 1200.0), o.oid))
 
     def _dip_bids(self, m: "StockMarket") -> None:
         """低吸：开盘后在心理价位预埋买单——前一日收盘下方若干个波动、整数关口、近 20 日低点。"""

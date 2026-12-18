@@ -2,7 +2,7 @@
 import math
 
 from simcore import rules as R
-from simcore.retail import (MIX_HOT, MIX_NORMAL, T_HOLD, T_MOM, T_SHORT, RetailPopulation)
+from simcore.retail import (MIX_HOT, MIX_NORMAL, STOP_USE, T_HOLD, T_MOM, T_SHORT, RetailPopulation)
 
 
 def _retail(eng, sym):
@@ -23,7 +23,11 @@ def test_account_types_and_costs_from_real_chips(engine_factory):
         assert costs[len(costs) // 10] < costs[-len(costs) // 10] * 0.95
     m, r = _retail(eng, "sz000001")
     assert all(r.stop[i] == 0.0 for i in r._by_type[T_HOLD])               # 长持：没有止损
-    assert all(r.stop[i] <= -0.04 for i in r._by_type[T_SHORT])
+    # only part of the short-term traders keep a stop (STOP_USE); those who do set it 4%+ below cost
+    short = r._by_type[T_SHORT]
+    with_stop = [i for i in short if r.stop[i] != 0.0]
+    assert all(r.stop[i] <= -0.04 for i in with_stop)
+    assert abs(len(with_stop) / len(short) - STOP_USE[T_SHORT]) < 0.1
 
 
 def test_disposition_effect_is_v_shaped(engine_factory):
