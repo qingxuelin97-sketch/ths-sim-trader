@@ -994,7 +994,7 @@ class Regulator:
             flows = self.seat_flow.get(sym)
             est = flows is None or sym not in self.eng.markets
             if est:
-                buy_seats, sell_seats = self._synthetic_seats(sym, e["amount"])
+                buy_seats, sell_seats = self._synthetic_seats(sym, e["amount"], e["pct"])
             else:
                 items = [{"seat": k, "buy": round(v[0], 0), "sell": round(v[1], 0)} for k, v in flows.items()]
                 buy_seats = sorted(items, key=lambda x: -x["buy"])[:5]
@@ -1015,23 +1015,24 @@ class Regulator:
             return board
         return sym[:2].upper() + "-MAIN"
 
-    def _synthetic_seats(self, sym: str, amount: float) -> tuple[list, list]:
-        """全市场层个股没有逐账户成交：按典型上榜席位集中度估算（ASSUMPTION，标注为估算）。"""
-        rng = random.Random(zlib.crc32(f"{sym}{self.eng.date}".encode()))
-        kinds = ["机构专用", "游资营业部A", "游资营业部B", "量化交易席位A", "散户集中营业部1", "散户集中营业部2"]
-        share = [0.06, 0.04, 0.03, 0.025, 0.02]
+    def _synthetic_seats(self, sym: str, amount: float, pct: float = 0.0) -> tuple[list, list]:
+        """全市场层个股没有逐账户成交：按典型上榜席位集中度估算（ASSUMPTION，标注为估算）。
 
-        def make(side: int) -> list:
-            out = []
-            ks = rng.sample(kinds, 5)
-            for k, sh in zip(ks, share):
-                a = amount * sh * rng.uniform(0.6, 1.4)
-                other = a * rng.uniform(0.0, 0.3)
-                b, sl = (a, other) if side == 0 else (other, a)
-                out.append({"seat": k, "buy": round(b, 0), "sell": round(sl, 0), "net": round(b - sl, 0)})
-            out.sort(key=lambda x: -(x["buy"] if side == 0 else x["sell"]))   # 买入/卖出金额前五，按金额排序
-            return out
-        return make(0), make(1)
+        和真实龙虎榜一样只有一组席位，每个席位同时有买入额和卖出额；买入前五按买入额、
+        卖出前五按卖出额排序，同一席位可以同时出现在两张表里（金额相同）。"""
+        rng = random.Random(zlib.crc32(f"{sym}{self.eng.date}".encode()))
+        hk = {"sh": "沪股通专用", "sz": "深股通专用"}.get(sym[:2])
+        pool = ["机构专用", "机构专用", "游资营业部A", "游资营业部B", "游资营业部C", "量化交易席位A",
+                "量化交易席位B", "散户集中营业部1", "散户集中营业部2", "散户集中营业部3"] + ([hk] if hk else [])
+        up = pct >= 0
+        seats = []
+        for k in rng.sample(pool, 8):
+            b = amount * rng.uniform(0.004, 0.045) * (1.35 if up else 0.75)
+            sl = amount * rng.uniform(0.004, 0.045) * (0.75 if up else 1.35)
+            seats.append({"seat": k, "buy": round(b, 0), "sell": round(sl, 0), "net": round(b - sl, 0)})
+        buy = [dict(x) for x in sorted(seats, key=lambda x: -x["buy"])[:5]]
+        sell = [dict(x) for x in sorted(seats, key=lambda x: -x["sell"])[:5]]
+        return buy, sell
 
     def lhb(self, date: Optional[str] = None) -> dict[str, Any]:
         if not self.lhb_hist:

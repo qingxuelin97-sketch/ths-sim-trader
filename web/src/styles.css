@@ -609,3 +609,7 @@ select.ot-in { padding: 0 1px; }
 .live-form { display: flex; gap: 8px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
 .btn-buy { background: #E4393C; color: #fff; border-color: #C82E31; }
 .btn-sell { background: #2B7BE4; color: #fff; border-color: #1F63BF; }
+
+/* 盘口雷达 / 跟庄猎手 */
+.dt tr.clickable { cursor: pointer; }
+.dt tr.clickable:hover td { background: #eef3fb; }

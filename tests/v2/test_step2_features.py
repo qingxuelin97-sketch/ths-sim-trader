@@ -159,3 +159,76 @@ def test_f10_for_any_stock_of_the_whole_market():
         assert f.get("holders_count", 0) > 0
         assert len(f.get("top_float_holders") or []) >= 5
         assert all(h["name"] for h in f["top_float_holders"])
+
+
+def test_main_force_tactics_place_real_orders_and_clean_up():
+    eng = _eng(("sz000721",))
+    sym = "sz000721"
+    with pytest.raises(ValueError):          # the director needs the sandbox
+        API.call(eng, "sandbox", {"action": "tactic", "symbol": sym, "tactic": "SUPPORT_DISTRIBUTE"})
+    API.call(eng, "sandbox", {"action": "enable"})
+    API.call(eng, "sandbox", {"action": "start", "symbol": sym})
+    eng.run_until(R.T_0930 + 600)
+    v = API.call(eng, "sandbox", {"action": "tactic", "symbol": sym, "tactic": "SUPPORT_DISTRIBUTE"})
+    assert v["campaigns"][0]["play"].startswith("托单派发")
+    ag = next(a for a in eng.markets[sym].agents if a.cls == "M")
+    walls = [o for o in ag.live.values() if o.tag == "wall"]
+    assert walls and walls[0].side == BUY                    # a real bid wall in the book
+    # switching tactics pulls the old wall; after the play ends nothing is left behind
+    API.call(eng, "sandbox", {"action": "tactic", "symbol": sym, "tactic": "SHAKEOUT_STOP_HUNT"})
+    assert not [o for o in ag.live.values() if o.tag == "wall" and o.side == BUY]
+    eng.run_until(eng.t + 700)
+    assert ag.play is None and not [o for o in ag.live.values() if o.tag in ("wall", "ice")]
+    msgs = [n["msg"] for n in eng.mainforce.notes]
+    assert any(x.startswith("盘口战术结束") for x in msgs) and any(x.startswith("盘口战术切换") for x in msgs)
+
+
+def test_radar_spots_a_wall_and_a_pulled_wall_from_public_data_only():
+    import json
+    eng = _eng(("sz000721",))
+    sym = "sz000721"
+    assert eng.select_role("main_force", tier=1, reset=True)["ok"]       # 2000万 personal account
+    eng.run_until(R.T_0930 + 900)
+    m = eng.markets[sym]
+    bid = m.book.best_bid()
+    import statistics
+    med = statistics.median(q for _, q, _ in m.book.depth(BUY, 10))
+    med5 = statistics.median(q for _, q, _ in m.book.depth(BUY, 5))
+    qty = int(max(med * 6, med5 * 4, 330_000 / (bid / 100.0))) // 100 * 100 + 100
+    assert qty * bid / 100.0 < eng.user.free_cash, "test needs a book whose median level fits the account"
+    r = eng.place_order(sym, "BUY", "LIMIT", (bid - 3) / 100.0, qty)
+    assert r["ok"], r
+    rd = API.call(eng, "radar", {"symbol": sym})
+    assert any(w["side"] == "买" and abs(w["price"] - (bid - 3) / 100.0) < 1e-6 for w in rd["walls"])
+    assert eng.cancel_order(r["order"]["oid"])["ok"]
+    eng.run_until(eng.t + 3)
+    rd = API.call(eng, "radar", {"symbol": sym})
+    assert any(e["kind"] == "闪撤" for e in rd["events"])
+    # nothing about who placed which order
+    txt = json.dumps(rd, ensure_ascii=False)
+    for leak in ("U.MF", "owner", "\"cls\"", "aid", "主力账户"):
+        assert leak not in txt
+
+
+def test_hunter_scores_the_whole_market_from_public_signals():
+    eng = SimEngine(seed=5, load_state=False, state_file=None, symbols=["sz000001"], whole_market=True)
+    eng.run_until(R.T_0930 + 45 * 60)
+    h = API.call(eng, "hunter", {"limit": 30})
+    rows = h["rows"]
+    assert rows and len(rows) <= 30
+    assert all(r["signals"] for r in rows)
+    assert [r["score"] for r in rows] == sorted((r["score"] for r in rows), reverse=True)
+    assert any(not r["full_sim"] for r in rows)              # not only the fully simulated stocks
+
+
+def test_estimated_lhb_seats_are_one_consistent_set_ranked_by_amount():
+    eng = _eng()
+    for pct in (9.9, -9.9):
+        b, s = eng.regulator._synthetic_seats("sz002001", 3e8, pct)
+        assert len(b) == 5 and len(s) == 5
+        assert [x["buy"] for x in b] == sorted((x["buy"] for x in b), reverse=True)
+        assert [x["sell"] for x in s] == sorted((x["sell"] for x in s), reverse=True)
+        for x in b:                       # a seat on both lists is the same seat with the same amounts
+            for y in s:
+                if x["seat"] == y["seat"] and x["seat"] != "机构专用":
+                    assert (x["buy"], x["sell"], x["net"]) == (y["buy"], y["sell"], y["net"])

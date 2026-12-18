@@ -6,14 +6,16 @@ import { useSim } from '../store'
 interface Camp {
   symbol: string; name: string; stage: string; stage_cn: string; day_in_stage: number; stage_days: number; days: number
   shares: number; hold_pct: number; avg_cost: number; cash: number; counterplay: string; start_date: string
+  play?: string; play_phase?: string
 }
-interface MF { sandbox: boolean; note: string; campaigns?: Camp[]; log?: { date: string; name: string; msg: string }[]; stages?: Record<string, string> }
+interface MF { sandbox: boolean; note: string; campaigns?: Camp[]; log?: { date: string; name: string; msg: string }[]; stages?: Record<string, string>; tactics?: Record<string, string> }
 
 /** 主力沙盒（上帝视角）+ 导演台：默认关闭；打开后可看 AI 主力的阶段、成本、仓位并强制切换阶段 */
 export function SandboxWin() {
   const { sym, confirm, toast, alert } = useSim()
   const [d, setD] = useState<MF | null>(null)
   const [stage, setStage] = useState('TREND_MARKUP')
+  const [tactic, setTactic] = useState('PRESS_ACCUMULATE')
   const load = () => api.x<MF>('mainforce').then(setD).catch(() => {})
   useEffect(() => { load(); const t = setInterval(load, 3000); return () => clearInterval(t) }, [])
   const act = async (args: Record<string, unknown>, ok: string) => {
@@ -57,10 +59,17 @@ export function SandboxWin() {
           <button className="btn btn-def" onClick={() => act({ action: 'force_stage', symbol: sym, stage }, '已切换主力阶段')}>对当前股票切换阶段</button>
           <button className="btn" onClick={() => act({ action: 'start', symbol: sym }, '已在当前股票安排 AI 主力')}>在当前股票安排主力</button>
         </div>
+        <div className="btn-row">
+          <select value={tactic} onChange={(e) => setTactic(e.target.value)}>
+            {Object.entries(d.tactics ?? {}).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+          </select>
+          <button className="btn btn-def" onClick={() => act({ action: 'tactic', symbol: sym, tactic }, '已发动盘口战术')}>对当前股票发动盘口战术</button>
+          <span className="w-dim">挂出的墙是真实委托，会被成交；撤单同样受异常交易监控</span>
+        </div>
       </Group>
       <Group title={`在场的 AI 主力（${d.campaigns?.length ?? 0}）`}>
         <table className="dt num">
-          <thead><tr><th className="l">股票</th><th className="l">阶段</th><th>阶段天数</th><th>坐庄天数</th><th>持股</th><th>占总股本</th><th>成本</th><th>可用资金</th><th className="l">反制</th></tr></thead>
+          <thead><tr><th className="l">股票</th><th className="l">阶段</th><th>阶段天数</th><th>坐庄天数</th><th>持股</th><th>占总股本</th><th>成本</th><th>可用资金</th><th className="l">盘口战术</th><th className="l">反制</th></tr></thead>
           <tbody>
             {(d.campaigns ?? []).map((c) => (
               <tr key={c.symbol}>
@@ -68,6 +77,7 @@ export function SandboxWin() {
                 <td>{c.day_in_stage}/{c.stage_days}</td><td>{c.days}</td>
                 <td>{c.shares.toLocaleString()}</td><td>{c.hold_pct.toFixed(2)}%</td>
                 <td>{c.avg_cost ? c.avg_cost.toFixed(2) : '—'}</td><td>{(c.cash / 1e4).toFixed(0)}万</td>
+                <td className="l dt-msg">{c.play ? `${c.play} · ${c.play_phase}` : '—'}</td>
                 <td className="l dt-msg">{c.counterplay || '—'}</td>
               </tr>
             ))}

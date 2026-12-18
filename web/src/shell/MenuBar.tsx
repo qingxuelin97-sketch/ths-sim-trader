@@ -112,6 +112,9 @@ export function MenuBar() {
       { label: '每日复盘', run: win('review', 'debrief') },
       { label: '白话词典', run: win('review', 'glossary') },
       { label: '短线精灵', run: win('shortline') },
+      SEP,
+      { label: '盘口雷达（主力手法识别）', run: win('radar') },
+      { label: '主力跟庄猎手', run: win('hunter') },
     ]],
     ['工具', [
       { label: status?.paused ? '继续' : '暂停', run: () => ctl(status?.paused ? 'resume' : 'pause') },

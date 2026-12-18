@@ -46,6 +46,25 @@ CAPITAL_FLOAT_SHARE = 0.03          # ASSUMPTION：主力资金约为流通市�
 MAX_HOLD_TOTAL = 0.045              # 主力自觉控制在总股本 4.5% 以下，避免触发 5% 举牌
 MAX_PARTICIPATION = 0.22            # 盘中成交占比上限（低于异常交易“比例较高”30% 的标准）
 
+# 盘口战术（旧版 microstructure.TACTICAL_PLAY_LABELS 接回）。挂出的“墙”是真实委托：会被成交，
+# 撤单计入异常交易监控（虚假申报），被警示后主力收手。
+TACTICS = {
+    "PRESS_ACCUMULATE": "压单吸筹（上方压单墙 + 买一分批低吸）",
+    "SUPPORT_DISTRIBUTE": "托单派发（下方托单墙 + 卖一分批出货）",
+    "SHAKEOUT_STOP_HUNT": "洗盘挖坑（急速下杀击穿止损位 + 低位回收）",
+    "BULL_TRAP_FAKEOUT": "诱多假突破（小单点火拉升 + 撤托派发）",
+}
+TACTICS_OF_STAGE = {
+    "BOX_ACCUMULATION": ("PRESS_ACCUMULATE",),
+    "GOLDEN_PIT_SHAKEOUT": ("SHAKEOUT_STOP_HUNT",),
+    "TREND_MARKUP": ("SHAKEOUT_STOP_HUNT",),
+    "HIGH_DISTRIBUTION": ("SUPPORT_DISTRIBUTE", "BULL_TRAP_FAKEOUT"),
+}
+TACTIC_HAZARD_SEC = 2.5 * 3600      # ASSUMPTION：在合适阶段平均每 2.5 小时交易时间发动一次
+TACTIC_DURATION = (240.0, 600.0)    # 每次 4–10 分钟
+TACTIC_COOLDOWN = 1800.0            # 两次之间至少隔 30 分钟
+WALL_MULT = (1.6, 2.8)              # 墙的大小：盘口五档平均挂单量的 1.6–2.8 倍（旧版参数）
+
 
 class MainForceAgent(Agent):
     cls = "M"
@@ -59,10 +78,19 @@ class MainForceAgent(Agent):
         self.next_act = 0.0
         self.done_today = 0
         self.target_today = 0
+        self.play: Optional[dict[str, Any]] = None
+        self.pending_play: Optional[str] = None
+        self.play_cooldown = 0.0
+        self.log: Any = None                         # set by the manager: log(msg)
 
     def on_day_start(self, m: "StockMarket") -> None:
         self.done_today = 0
         self.next_act = 0.0
+        if self.play:
+            self.cancel_tag(m, "wall")
+            self.cancel_tag(m, "ice")
+        self.play = None
+        self.play_cooldown = 0.0
 
     def on_fill(self, o: Order, qty: int, price: int, m: "StockMarket") -> None:
         self.done_today += qty if o.side == BUY else -qty
@@ -77,13 +105,31 @@ class MainForceAgent(Agent):
 
     def step(self, m: "StockMarket", dt: float) -> None:
         if m.phase != "CONTINUOUS" or self.restricted or m.t < self.next_act:
+            if self.play and (self.restricted or m.phase != "CONTINUOUS"):
+                self.end_play(m, "停止")
             return
         rng = self.rng
-        self.next_act = m.t + rng.uniform(6.0, 25.0)
+        gap = rng.uniform(6.0, 25.0)
+        self.next_act = m.t + gap
         c = self.camp
         stage = c["stage"]
         bid, ask = m.book.best_bid(), m.book.best_ask()
         if bid is None or ask is None:
+            return
+        # 盘口战术：按阶段偶尔发动（或由沙盒导演台指定），执行期间替代常规挂单
+        if self.play and m.t >= self.play["until"]:
+            self.end_play(m, "结束")
+        if self.play is None:
+            kind = self.pending_play
+            if kind is None and not c.get("retreat") and m.t >= self.play_cooldown and m.t < R.T_1457 - 900:
+                opts = TACTICS_OF_STAGE.get(stage, ())
+                if opts and rng.random() < gap / TACTIC_HAZARD_SEC:
+                    kind = rng.choice(opts)
+            if kind:
+                self.pending_play = None
+                self.start_play(m, kind)
+        if self.play:
+            self.step_play(m, bid, ask)
             return
         mid = m.mid_c()
         vol_win = max(1, m.volume_over(180.0))
@@ -132,6 +178,110 @@ class MainForceAgent(Agent):
                 if stage == "HIGH_DISTRIBUTION" and rng.random() < 0.3 and free > 0:
                     qb = round_lots(m.spec.board, min(child_cap * 0.3, free / max(1, bid) * 100 * 0.2))
                     self._buy(m, max(m.dn, bid - 2), qb, "prop")  # 护盘托单，边托边出
+
+    # -- 盘口战术 ---------------------------------------------------------------------------
+    def _level_size(self, m: "StockMarket", side: int) -> int:
+        d = m.book.depth(side, 5)
+        return int(sum(q for _, q, _ in d) / max(1, len(d))) if d else 0
+
+    def _note(self, msg: str) -> None:
+        if callable(self.log):
+            self.log(msg)
+
+    def start_play(self, m: "StockMarket", kind: str) -> bool:
+        if kind not in TACTICS or m.phase != "CONTINUOUS" or self.restricted:
+            return False
+        bid, ask = m.book.best_bid(), m.book.best_ask()
+        if bid is None or ask is None:
+            return False
+        if self.play:
+            self.end_play(m, "切换")
+        rng = self.rng
+        h = self.acct.h(m.sym)
+        anchor = m.last_or_prev()
+        self.play = {"kind": kind, "start": m.t, "until": m.t + rng.uniform(*TACTIC_DURATION), "anchor": anchor,
+                     "phase": "", "wall_qty": 0, "depth": rng.uniform(0.015, 0.03)}
+        base = max(self._level_size(m, SELL if kind == "PRESS_ACCUMULATE" else BUY), 100)
+        wall = int(base * rng.uniform(*WALL_MULT))
+        if kind == "PRESS_ACCUMULATE":
+            q = round_lots(m.spec.board, min(wall, h.sellable * 0.4))
+            if q > 0:
+                self.limit(m, SELL, clip_price(m, SELL, ask + rng.randint(1, 2)), q, "wall")
+                self.play["wall_qty"] = q
+            self.play["phase"] = "压单墙 + 买一低吸"
+        elif kind in ("SUPPORT_DISTRIBUTE", "BULL_TRAP_FAKEOUT"):
+            q = round_lots(m.spec.board, min(wall, self.acct.free_cash / max(1, bid) * 100 * 0.3))
+            if q > 0:
+                self.limit(m, BUY, clip_price(m, BUY, bid - rng.randint(1, 2)), q, "wall")
+                self.play["wall_qty"] = q
+            self.play["phase"] = "托单墙 + 卖一出货" if kind == "SUPPORT_DISTRIBUTE" else "点火拉升"
+        else:
+            self.play["phase"] = "急速下杀"
+        self._note(f"盘口战术：{TACTICS[kind]}")
+        return True
+
+    def end_play(self, m: "StockMarket", why: str = "结束") -> None:
+        if not self.play:
+            return
+        self.cancel_tag(m, "wall")
+        self.cancel_tag(m, "ice")
+        self._note(f"盘口战术{why}：{TACTICS[self.play['kind']]}")
+        self.play = None
+        self.play_cooldown = m.t + TACTIC_COOLDOWN
+
+    def step_play(self, m: "StockMarket", bid: int, ask: int) -> None:
+        pl = self.play
+        assert pl is not None
+        rng = self.rng
+        h = self.acct.h(m.sym)
+        kind = pl["kind"]
+        anchor = pl["anchor"]
+        vol_win = max(1, m.volume_over(180.0))
+        child = max(0, int(vol_win * MAX_PARTICIPATION * self.caution * 0.5))
+        small = round_lots(m.spec.board, max(100, self._level_size(m, BUY if kind == "PRESS_ACCUMULATE" else SELL) * 0.3))
+        frac = (m.t - pl["start"]) / max(1.0, pl["until"] - pl["start"])
+        # a wall that is being eaten is pulled (they do not want the fill)
+        if pl["wall_qty"] and self.live_qty(SELL if kind == "PRESS_ACCUMULATE" else BUY, "wall") < pl["wall_qty"] * 0.7:
+            self.cancel_tag(m, "wall")
+            pl["wall_qty"] = 0
+        if kind == "PRESS_ACCUMULATE":
+            # 买一挂小单反复补（冰山式），偶尔吃掉回落到锚定价附近的卖单
+            if self.live_qty(BUY, "ice") == 0 and self.target_today - self.done_today > 0:
+                self._buy(m, bid, min(small, child or small), "ice")
+            if ask <= anchor + 1 and rng.random() < 0.3:
+                self._buy(m, ask, min(small, child or small), "acc")
+        elif kind == "SUPPORT_DISTRIBUTE":
+            if self.live_qty(SELL, "ice") == 0 and h.sellable > 0:
+                self._sell(m, ask, min(small, child or small, h.sellable), "ice")
+            if bid >= anchor - 1 and rng.random() < 0.3 and h.sellable > 0:
+                self._sell(m, bid, min(small, child or small, h.sellable), "dist")
+        elif kind == "SHAKEOUT_STOP_HUNT":
+            floor = int(anchor * (1.0 - pl["depth"]))
+            if frac < 0.5:
+                pl["phase"] = "急速下杀"
+                if bid > floor and h.sellable > 0:
+                    q = round_lots(m.spec.board, min(h.sellable * 0.1, max(child, small)))
+                    self._sell(m, max(floor, bid), q, "shake")
+            else:
+                pl["phase"] = "低位回收"
+                if self.live_qty(BUY, "ice") == 0:
+                    self._buy(m, bid, min(small * 2, max(child, small)), "ice")
+                if ask <= anchor and rng.random() < 0.4:
+                    self._buy(m, ask, min(small * 2, max(child, small)), "pit_buy")
+        elif kind == "BULL_TRAP_FAKEOUT":
+            ceil = int(anchor * 1.02)
+            if frac < 0.5:
+                pl["phase"] = "点火拉升"
+                if ask < ceil and rng.random() < 0.5 and self.acct.free_cash > ask * small / 100:
+                    self._buy(m, ask, small, "bait")       # 小单吃单点火（仍受总股本 4.5% 上限约束）
+            else:
+                if pl["phase"] != "撤托出货":
+                    pl["phase"] = "撤托出货"
+                    self.cancel_tag(m, "wall")
+                    pl["wall_qty"] = 0
+                if h.sellable > 0 and bid >= anchor:
+                    q = round_lots(m.spec.board, min(h.sellable * 0.08, max(child, small)))
+                    self._sell(m, bid, q, "dump")
 
     def _buy(self, m: "StockMarket", px: int, q: int, tag: str) -> None:
         if q <= 0 or px <= 0:
@@ -219,7 +369,10 @@ class MainForceManager:
             a = MainForceAgent(c["aid"], m, random.Random(self.rng.random()), c)
             m.agents.insert(max(0, len(m.agents) - 1), a)   # before the user agent
         a.camp = c
-        a.on_day_start(m)
+        a.log = lambda msg, c=c: self._log(c, msg)
+        if getattr(a, "day", None) != self.eng.date:       # re-attaching on the same day keeps intraday state
+            a.day = self.eng.date
+            a.on_day_start(m)
         a.target_today = self._target(m, c)
 
     def _detach(self, m: "StockMarket") -> None:
@@ -311,6 +464,7 @@ class MainForceManager:
             out["campaigns"] = [self._row(c) for c in self.campaigns.values() if sym is None or c["symbol"] == sym]
             out["log"] = list(reversed(self.notes[-60:]))
             out["stages"] = STAGES
+            out["tactics"] = TACTICS
         return out
 
     def _row(self, c: dict[str, Any]) -> dict[str, Any]:
@@ -319,7 +473,10 @@ class MainForceManager:
         if m is not None:
             self._sync_from_agent(m, c)
         avg = c["cost_total"] / c["shares"] if c["shares"] > 0 else 0.0
+        ag = self._agent(m) if m is not None else None
+        play = ag.play if ag is not None else None
         return {"symbol": c["symbol"], "name": c["name"], "stage": c["stage"], "stage_cn": STAGES[c["stage"]],
+                "play": TACTICS[play["kind"]] if play else "", "play_phase": play["phase"] if play else "",
                 "day_in_stage": c["day_in_stage"], "stage_days": c["stage_days"], "days": c["days"],
                 "shares": c["shares"], "hold_pct": round(c["shares"] / total * 100, 3), "avg_cost": round(avg, 3),
                 "cash": round(c["cash"], 0), "counterplay": c.get("counterplay", ""), "start_date": c["start_date"]}
@@ -330,7 +487,7 @@ class MainForceManager:
             self.sandbox_on = True
         elif act == "disable":
             self.sandbox_on = False
-        elif act in ("force_stage", "start"):
+        elif act in ("force_stage", "start", "tactic"):
             if not self.sandbox_on:
                 raise ValueError("导演台只在沙盒（上帝视角）模式下可用")
             sym = R.normalize_symbol(str(a.get("symbol", "")))
@@ -349,6 +506,14 @@ class MainForceManager:
                 c["stage_days"] = self.rng.randint(*DURATION[st])
                 self._log(c, f"导演台切换阶段 → {STAGES[st]}")
             self._attach(m, c)
+            if act == "tactic":
+                kind = str(a.get("tactic", ""))
+                if kind not in TACTICS:
+                    raise ValueError(f"未知战术：{kind}")
+                ag = self._agent(m)
+                if ag is not None and not ag.start_play(m, kind):
+                    ag.pending_play = kind        # 非连续竞价时段：开盘后立即发动
+                    self._log(c, f"导演台：{TACTICS[kind]}将在连续竞价开始后发动")
         return self.public_view(a.get("symbol"))
 
     # -- persistence -------------------------------------------------------------------

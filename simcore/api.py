@@ -101,6 +101,15 @@ def call(eng: "SimEngine", method: str, a: dict[str, Any]) -> Any:
         if mf is None:
             raise ValueError("未知接口: sandbox")
         return mf.sandbox(a)
+    if method == "radar":
+        from . import radar as RD
+        s = _sym(eng, a.get("symbol"))
+        if not s or R.is_us_symbol(s):
+            raise ValueError("盘口雷达只支持 A 股")
+        return RD.orderflow(eng, s)
+    if method == "hunter":
+        from . import radar as RD
+        return RD.hunter(eng, int(a.get("limit") or 50))
     if method == "live":
         lv = getattr(eng, "live", None)
         if lv is None:

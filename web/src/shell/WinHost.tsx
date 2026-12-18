@@ -10,6 +10,7 @@ import { DiscloseWin } from '../windows/DiscloseWin'
 import { HelpWin } from '../windows/HelpWin'
 import { LhbWin } from '../windows/LhbWin'
 import { LiveWin } from '../windows/LiveWin'
+import { HunterWin, RadarWin } from '../windows/RadarWin'
 import { RoleCenter } from '../windows/RoleCenter'
 import { SandboxWin } from '../windows/SandboxWin'
 import { ShortLine } from '../windows/ShortLine'
@@ -31,6 +32,8 @@ const DEFS: Record<WinId, WinDef> = {
   disclose: { title: '权益披露 · 举牌 · 公告', w: 1060, h: 680, render: () => <DiscloseWin /> },
   live: { title: '实盘交易（真实五档 · 纸面成交）', w: 1060, h: 640, render: () => <LiveWin /> },
   sandbox: { title: '主力沙盒（上帝视角）', w: 1000, h: 640, render: () => <SandboxWin /> },
+  radar: { title: '盘口雷达（公开盘口推断主力手法）', w: 1080, h: 640, render: () => <RadarWin /> },
+  hunter: { title: '主力跟庄猎手（全市场公开信息扫描）', w: 1180, h: 680, render: () => <HunterWin /> },
 }
 
 function WinFrame({ win, top }: { win: WinState; top: boolean }) {
