@@ -142,7 +142,7 @@ def _read_rows(p: Path) -> list[dict]:
         return []
 
 
-def _load_history(sym: str) -> list[dict]:
+def _load_history(sym: str, *, fetch_missing: bool = True) -> list[dict]:
     """Real daily bars: the curated cache (data/kline_cache) or the whole-market cache
     (data/universe/klines, refreshed by tools/fetch_universe.py) — whichever is more recent."""
     a = _read_rows(DATA_DIR / "kline_cache" / f"{sym}_1d.json")
@@ -151,7 +151,7 @@ def _load_history(sym: str) -> list[dict]:
         from . import browser
         if browser.in_browser():
             b = browser.remote_klines(sym)
-        elif not a and not sym.startswith("us") and not sym.startswith(("sh000", "sz399", "bj899")):
+        elif fetch_missing and not a and not sym.startswith("us") and not sym.startswith(("sh000", "sz399", "bj899")):
             from .datafeed import fetch_daily        # local server: this one stock, fetched once
             b = fetch_daily(sym)
     if b and (not a or b[-1].get("time", "") > a[-1].get("time", "")):

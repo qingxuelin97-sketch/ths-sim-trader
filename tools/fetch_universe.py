@@ -28,6 +28,7 @@ import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -417,6 +418,32 @@ FIELDS = ["symbol", "name", "board", "industry", "prev_close", "total_shares", "
           "limit_ups", "hot", "n_days", "py", "lu_last", "ld_last"]
 
 
+def session_date(histories):
+    """Use the most widely represented last session, not a lone later IPO."""
+    dates = Counter(bars[-1]["time"] for bars in histories.values() if bars)
+    return max(dates, key=lambda day: (dates[day], day), default="")
+
+
+def _cached(path):
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+        return rows if rows and isinstance(rows, list) and rows[-1].get("time") else []
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+def _needs_refresh(bars, target, age_seconds):
+    # Restoring a CI cache changes mtimes even if every bar is a day old.
+    return not bars or (bars[-1]["time"] < target if target else age_seconds >= 12 * 3600)
+
+
+def _prefer_bars(saved, incoming):
+    if not incoming or (saved and (incoming[-1]["time"] < saved[-1]["time"] or
+                                   (incoming[-1]["time"] == saved[-1]["time"] and len(incoming) < len(saved)))):
+        return saved
+    return incoming
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=250)
@@ -463,16 +490,17 @@ def main() -> None:
           f"{sum(1 for s in universe if s['board'] == 'STAR')} 科创板, "
           f"{sum(1 for s in universe if s['board'] == 'CHINEXT')} 创业板)")
 
+    idx = fetch_indices(args.days)
+    target = session_date(idx)
     kl: dict[str, list[dict]] = {}
     todo = []
     for s in universe:
         p = kl_dir / f"{s['symbol']}.json"
-        if p.exists() and (args.no_klines or time.time() - p.stat().st_mtime < 12 * 3600):
-            try:
-                kl[s["symbol"]] = json.loads(p.read_text(encoding="utf-8"))
+        cached = _cached(p) if p.exists() else []
+        if cached:
+            kl[s["symbol"]] = cached
+            if not _needs_refresh(cached, target, time.time() - p.stat().st_mtime):
                 continue
-            except Exception:
-                pass
         if not args.no_klines:
             todo.append(s["symbol"])
     t0 = time.time()
@@ -482,19 +510,33 @@ def main() -> None:
         for i, f in enumerate(as_completed(futs), 1):
             sym = futs[f]
             try:
-                bars = f.result()
+                bars = _prefer_bars(kl.get(sym, []), f.result())
+                if not bars or bars is kl.get(sym):
+                    fails += 1
+                    continue
+                file = kl_dir / f"{sym}.json"
+                tmp = file.with_suffix(".tmp")
+                tmp.write_text(json.dumps(bars, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+                tmp.replace(file)
                 kl[sym] = bars
-                (kl_dir / f"{sym}.json").write_text(json.dumps(bars, ensure_ascii=False, separators=(",", ":")),
-                                                    encoding="utf-8")
             except Exception:
                 fails += 1
             if i % 500 == 0:
                 print(f"  klines {i}/{len(todo)}  {time.time() - t0:.0f}s  fails={fails}", flush=True)
     print(f"klines: fetched {len(todo) - fails}/{len(todo)} in {time.time() - t0:.0f}s, cached {len(kl)}")
 
+    asof = session_date(kl)
+    if not asof:
+        raise RuntimeError("没有可用日线，保留原有快照")
+    coverage = Counter(bars[-1]["time"] for bars in kl.values() if bars)
+    print(f"session {asof}: {coverage[asof]}/{len(universe)} stocks, index target {target or 'unknown'}")
+    # Keep an outlying later bar in the cache for the next run, not in today's calibration.
+    kl = {s: [b for b in rows if b["time"] <= asof] for s, rows in kl.items()}
+    universe = [s for s in universe if s["symbol"] not in kl or kl[s["symbol"]]]
     facts = estimate(universe, kl)
     industries = sorted({s["industry"] for s in universe})
-    idx = fetch_indices(args.days)
+    idx = {s: [b for b in bars if b["time"] <= asof] for s, bars in idx.items()}
+    idx = {s: rows for s, rows in idx.items() if rows}
     if idx:
         (out_dir / "indices.json").write_text(json.dumps(idx, ensure_ascii=False, separators=(",", ":")),
                                               encoding="utf-8")
@@ -521,7 +563,7 @@ def main() -> None:
     snap = {
         "version": 1,
         "built_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "trade_date": max((b[-1]["time"] for b in kl.values() if b), default=""),
+        "trade_date": asof, "last_bar_counts": dict(sorted(coverage.items())),
         "source": "新浪 hs_a 列表 + 新浪申万一级行业 + 新浪/腾讯日K（近 %d 个交易日）" % args.days,
         "fields": FIELDS,
         "industries": industries,

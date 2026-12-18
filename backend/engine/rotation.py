@@ -4,7 +4,7 @@ import math
 import time
 from typing import Optional
 
-from backend.engine.backtest import _ema
+from simcore.indicators import _ema, _quadrant, _rolling_z, relative_rotation
 from backend.models import (
     AlphaRankItem,
     AlphaRankRequest,
@@ -55,30 +55,6 @@ ALPHA_PRESET_WEIGHTS: dict[str, dict[str, float]] = {
 }
 
 
-def _rolling_z(vals: list[float], window: int) -> list[float]:
-    n = len(vals)
-    w = max(5, int(window))
-    out: list[float] = []
-    for i in range(n):
-        seg = vals[max(0, i - w + 1) : i + 1]
-        m = sum(seg) / len(seg)
-        var = sum((x - m) ** 2 for x in seg) / max(1, len(seg))
-        sd = math.sqrt(var)
-        z = (vals[i] - m) / sd if sd > 1e-9 else 0.0
-        out.append(max(-3.5, min(3.5, z)))
-    return out
-
-
-def _quadrant(rs_ratio: float, rs_mom: float) -> tuple[str, str]:
-    if rs_ratio >= 100.0 and rs_mom >= 100.0:
-        return "LEADING", "领涨象限 (强趋势+强动能)"
-    if rs_ratio >= 100.0 and rs_mom < 100.0:
-        return "WEAKENING", "转弱象限 (强势减速防回调)"
-    if rs_ratio < 100.0 and rs_mom >= 100.0:
-        return "IMPROVING", "改善潜伏象限 (动能拐头回升)"
-    return "LAGGING", "滞后象限 (弱势探底)"
-
-
 def compute_rrg_rotation(
     metas: dict[str, StockMeta],
     bars_by_symbol: dict[str, list[KlineBar]],
@@ -106,21 +82,7 @@ def compute_rrg_rotation(
         max_aligned = max(max_aligned, len(common_dates))
 
         rs_raw = [100.0 * (s_map[d] / bench_map[d]) for d in common_dates]
-        rs_smooth = _ema(rs_raw, 8)
-        win = min(20, max(8, len(rs_smooth) // 2))
-        z_rs = _rolling_z(rs_smooth, win)
-        rs_ratio_series = [round(100.0 + 2.0 * z, 3) for z in z_rs]
-
-        # Rate of change of RS-Ratio -> smoothed -> standardized as JdK RS-Momentum
-        roc_lag = min(6, max(2, len(rs_ratio_series) // 6))
-        roc: list[float] = []
-        for i in range(len(rs_ratio_series)):
-            prev = rs_ratio_series[max(0, i - roc_lag)]
-            roc.append(((rs_ratio_series[i] - prev) / max(1e-6, prev)) * 100.0)
-        roc_smooth = _ema(roc, 5)
-        z_mom = _rolling_z(roc_smooth, win)
-        rs_mom_series = [round(100.0 + 2.0 * z, 3) for z in z_mom]
-
+        rs_ratio_series, rs_mom_series = relative_rotation(rs_raw)
         tail_n = min(req.tail_length, len(common_dates))
         tail = [
             RrgPoint(

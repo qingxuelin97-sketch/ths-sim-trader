@@ -516,12 +516,11 @@ class AlgoBook:
                 p["level"], p["trades"] = lvl, p["trades"] + 1
 
     def _pair_stats(self, ma, mb) -> tuple[float, float]:
-        ca = [b["close"] for b in ma.history[-60:]]
-        cb = [b["close"] for b in mb.history[-60:]]
-        n = min(len(ca), len(cb))
-        if n < 20:
+        from .research import aligned
+        dates, (ca, cb) = aligned([ma.history, mb.history], 60)
+        if len(dates) < 20:
             return 0.0, 0.0
-        sp = [math.log(a) - math.log(b) for a, b in zip(ca[-n:], cb[-n:]) if a > 0 and b > 0]
+        sp = [math.log(a) - math.log(b) for a, b in zip(ca, cb)]
         return statistics.mean(sp), statistics.pstdev(sp)
 
     def _run_pairs(self, t: dict[str, Any], m) -> None:

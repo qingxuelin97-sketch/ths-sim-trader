@@ -60,11 +60,19 @@ def build_bundle(out_path: Path) -> None:
 
 def build_kline_shards(out_dir: Path, days: int) -> None:
     src = ROOT / "data" / "universe" / "klines"
+    snap = json.loads((src.parent / "universe.json").read_text(encoding="utf-8"))
+    asof = snap.get("trade_date")
+    symbols = {row[snap["fields"].index("symbol")] for row in snap["rows"]}
     shards: list[dict] = [{} for _ in range(N_SHARDS)]
     n = 0
     for p in sorted(src.glob("*.json")):
+        if p.stem not in symbols:
+            continue
         try:
-            bars = json.loads(p.read_text(encoding="utf-8"))[-days:]
+            rows = json.loads(p.read_text(encoding="utf-8"))
+            bars = [b for b in rows if not asof or b["time"] <= asof][-days:]
+            if not bars:
+                continue
         except Exception:
             continue
         # compact rows: [date, open, high, low, close, volume_lots] (simcore.browser expands them)

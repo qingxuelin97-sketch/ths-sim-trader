@@ -563,6 +563,9 @@ class SimEngine:
                 prof.role.step(h)
                 if prof.algos.tasks:
                     prof.algos.step()
+                if prof.alert_rules:
+                    from .price_alerts import evaluate
+                    evaluate(self, prof)
             remaining -= h
             if R.phase(self.t) == "CONTINUOUS":
                 self._release_preopen()

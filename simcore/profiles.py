@@ -100,6 +100,12 @@ class Profile:
     """One role account with its own desks."""
 
     career = None        # CareerSystem; class default also covers older checkpoints
+    exercise = None
+    exercise_seq = 0
+    exercise_history = None
+    alert_rules = None
+    alert_seq = 0
+    alert_history = None
 
     def __init__(self, eng: "SimEngine", role_id: str, tier: int, capital: float) -> None:
         from .derivatives import DerivativesDesk
@@ -140,6 +146,9 @@ class Profile:
 
     # -- summary for the role switcher -------------------------------------------------
     def needs_quotes(self, symbol: str) -> bool:
+        if self.alert_rules and any(r["active"] and r["symbol"] == symbol and r["metric"].startswith("OBI")
+                                    for r in self.alert_rules.values()):
+            return True
         return (symbol in self.algos.active_symbols() or symbol in self.derivatives.shorts or
                 any(op.underlying == symbol for op in self.derivatives.options.values()))
 

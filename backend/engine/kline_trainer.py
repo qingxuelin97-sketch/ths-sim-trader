@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Literal, Optional
 
 from backend.engine.rules import calc_fees
+from simcore.indicators import _score_window_pattern
 from backend.models import (
     FeeConfig,
     KlineBar,
@@ -77,81 +78,6 @@ class _TrainerSession:
     finished: bool = False
     recorded_in_history: bool = False
     created_at: float = field(default_factory=time.time)
-
-
-def _score_window_pattern(bars: list[KlineBar], end_idx: int, focus: str) -> float:
-    """Score how closely visible bars[0..end_idx] match the requested main-force chart setup (zero future lookahead!)."""
-    if focus == "ANY" or end_idx < 22 or end_idx >= len(bars):
-        return 1.0
-    sub = bars[max(0, end_idx - 25) : end_idx + 1]
-    if len(sub) < 21:
-        return 0.0
-    closes = [b.close for b in sub]
-    highs = [b.high for b in sub]
-    lows = [b.low for b in sub]
-    vols = [max(1.0, float(b.volume_lots)) for b in sub]
-    c0 = max(0.01, closes[-1])
-    o0 = max(0.01, sub[-1].open)
-    h0 = highs[-1]
-    l0 = lows[-1]
-    ma5 = sum(closes[-5:]) / 5.0
-    ma10 = sum(closes[-10:]) / 10.0
-    ma20 = sum(closes[-20:]) / 20.0
-    hi20 = max(highs[-20:])
-    lo20 = min(lows[-20:])
-    lo5 = min(lows[-5:])
-    hi5 = max(highs[-5:])
-    ret5 = (c0 - closes[-6]) / max(0.01, closes[-6])
-    ret20 = (c0 - closes[-21]) / max(0.01, closes[-21])
-    avg_v10 = sum(vols[-11:-1]) / 10.0
-    vr = vols[-1] / max(1.0, avg_v10)
-    rng_pct = (hi20 - lo20) / max(0.01, ma20)
-
-    score = 0.0
-    if focus == "GOLDEN_PIT":
-        # Deep shakeout below MA20 with initial stabilization / bottom hammer
-        if lo5 < ma20 * 0.975:
-            score += 2.5
-        if ret20 < -0.04:
-            score += min(2.5, abs(ret20) * 18.0)
-        if c0 >= o0 or c0 > lo5 * 1.012:
-            score += 1.6
-        if c0 <= ma20 * 1.01:
-            score += 1.0
-    elif focus == "BREAKOUT_RETEST":
-        # Compact box & price testing / breaking right above MA20
-        ratio = c0 / max(0.01, ma20)
-        if 0.985 <= ratio <= 1.06:
-            score += 3.0
-        if ma5 >= ma20 * 0.985:
-            score += 1.5
-        if rng_pct <= 0.24:
-            score += 1.5
-        if c0 >= hi20 * 0.92:
-            score += 1.5
-    elif focus == "TREND_MARKUP":
-        # Classic bullish moving-average alignment & accelerating momentum
-        if c0 > ma5 > ma10 > ma20:
-            score += 4.0
-        elif c0 > ma5 > ma20:
-            score += 2.0
-        if ret5 > 0.015:
-            score += min(2.0, ret5 * 22.0)
-        if ret20 > 0.05:
-            score += min(2.0, ret20 * 10.0)
-    elif focus == "HIGH_DISTRIBUTION":
-        # Extended rally far above MA20 with heavy-volume churning or upper shadow / stalling
-        if c0 > ma20 * 1.06:
-            score += 2.5
-        if ret20 > 0.10:
-            score += min(2.5, ret20 * 12.0)
-        if vr >= 1.25:
-            score += min(1.8, (vr - 1.0) * 1.5)
-        upper_shadow = h0 - max(o0, c0)
-        body = max(0.01, abs(c0 - o0))
-        if upper_shadow > body * 0.9 or c0 < hi5 * 0.985:
-            score += 1.5
-    return score
 
 
 class KlineTrainerEngine:

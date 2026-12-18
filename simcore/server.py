@@ -299,6 +299,8 @@ def create_app(engine: Optional[SimEngine] = None, run_loop: bool = True) -> Fas
     async def api_x(method: str, request: Request) -> JSONResponse:
         from . import api as API
         args: dict[str, Any] = dict(request.query_params)
+        if method in ("trainer", "alerts") and request.method != "POST" and str(args.get("action", "status")).lower() not in ("status", "list", "history"):
+            raise HTTPException(405, "修改操作须使用 POST")
         if request.method == "POST":
             try:
                 body = await request.json()

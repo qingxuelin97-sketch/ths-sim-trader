@@ -61,6 +61,17 @@ def announcements(eng: "SimEngine", symbol: Optional[str] = None, limit: int = 1
 
 
 def call(eng: "SimEngine", method: str, a: dict[str, Any]) -> Any:
+    if method in ("trainer", "alerts"):
+        if a.get("role") and a.get("role") != eng.active_role:
+            raise ValueError("身份已切换，请刷新后再操作")
+        if method == "trainer":
+            from .training import query
+        else:
+            from .price_alerts import query
+        return query(eng, a)
+    if method in ("research", "backtest", "portfolio_backtest", "screener", "pairs", "correlation", "rrg"):
+        from .research import query
+        return query(eng, a.get("action", "catalog") if method == "research" else method, a)
     if method in ("order_preview", "signals"):
         from .execution import preview
         sym = _sym(eng, a.get("symbol"), promote=False)
