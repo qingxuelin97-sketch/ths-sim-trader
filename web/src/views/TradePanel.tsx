@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { api, cls, fmt, ORDER_TYPE_CN, sgn, type OrderType } from '../api'
-import { isOpenOrder, useSim, type TradeTab } from '../store'
+import { isOpenOrder, useSim, type PriceMode, type TradeTab } from '../store'
 import type { FillRec, Level, OrderRec, Position, SearchHit } from '../types'
 
 /** 交易面板（同花顺「网上股票交易」下单风格，停靠在底部，F12 显示/隐藏） */
@@ -75,9 +75,19 @@ export function TradePanel() {
 
 // ------------------------------------------------------------------ 买入 / 卖出
 
+/** 下单前预估（后端按可见盘口逐档计算，不冻结资金、不下单） */
+interface Preview {
+  qty: number; available: number; avg: number | null; slippage: number | null; fees: number
+  notional: number; reserve: number; note: string; levels: number; price: number
+}
+const PM_CN: Record<PriceMode, string> = { opp: '对手价', last: '最新价', own: '本方价' }
+const PM_TIP: Record<PriceMode, string> = {
+  opp: '买入取卖一、卖出取买一，通常立即成交', last: '最新成交价', own: '买入取买一、卖出取卖一，排队等待成交',
+}
+
 function OrderTab({ side }: { side: 'BUY' | 'SELL' }) {
   const {
-    sym, quote, account, workbench, draft, confirmOrders, status,
+    sym, quote, account, workbench, draft, confirmOrders, orderPrefs, status,
     setSym, refreshTrading, refreshWorkbench, alert, confirm, toast,
   } = useSim()
   const [code, setCode] = useState('')
@@ -87,7 +97,11 @@ function OrderTab({ side }: { side: 'BUY' | 'SELL' }) {
   const [qty, setQty] = useState('')
   const [busy, setBusy] = useState(false)
   const [rtab, setRtab] = useState<'pos' | 'orders' | 'fills'>('pos')
-  const priced = useRef('')
+  // 价格跟随盘口：默认按「默认委托价」自动更新，手动改价或点选价位后停止跟随
+  const [mode, setMode] = useState<PriceMode>(orderPrefs.priceMode)
+  const [follow, setFollow] = useState(true)
+  const [pv, setPv] = useState<Preview | null>(null)
+  const [pvErr, setPvErr] = useState('')
   const qtyRef = useRef<HTMLInputElement>(null)
 
   const isBuy = side === 'BUY'
@@ -97,33 +111,42 @@ function OrderTab({ side }: { side: 'BUY' | 'SELL' }) {
   const lot = q?.lot ?? 100
   const pos = (account?.positions ?? []).find((p) => p.symbol === sym && p.total > 0)
 
-  // 股票切换：委托方式、价格复位（须在「外部填单」effect 之前）
+  // 股票切换：委托方式复位，价格重新跟随盘口（须在「外部填单」effect 之前）
   useEffect(() => {
     setHits([])
     setOtype('LIMIT')
     setPrice('')
+    setMode(orderPrefs.priceMode)
+    setFollow(true)
   }, [sym])
+  useEffect(() => { setMode(orderPrefs.priceMode) }, [orderPrefs.priceMode])
   useEffect(() => {
     setCode(q?.code ?? sym.replace(/^(sh|sz|bj|us)/, ''))
   }, [sym, q?.code])
 
-  // 默认价格：首次拿到该股行情时填最新价
+  // 外部填单（点击五档、持仓、右键买卖）：填了价格就不再跟随盘口；数量按「下单后保留数量」处理
   useEffect(() => {
-    if (!q || priced.current === `${sym}|${side}`) return
-    priced.current = `${sym}|${side}`
-    if (draft.price === null) setPrice(q.price ? q.price.toFixed(2) : '')
-  }, [q?.symbol, sym, side])
-
-  // 外部填单（点击五档、持仓、右键买卖）
-  useEffect(() => {
-    if (draft.price !== null) { setPrice(draft.price.toFixed(2)); priced.current = `${sym}|${side}` }
+    if (draft.price !== null) { setPrice(draft.price.toFixed(2)); setFollow(false) }
     if (draft.qty !== null) setQty(String(draft.qty))
-    else setQty('')
+    else if (!orderPrefs.keepQty) setQty('')
   }, [draft.nonce])
 
   const ask1 = q?.asks[0]?.price ?? null
   const bid1 = q?.bids[0]?.price ?? null
   const isLimit = otype === 'LIMIT'
+  const pickPrice = (m: PriceMode): number | null => {
+    if (!q) return null
+    if (q.auction?.price) return q.auction.price
+    if (m === 'last') return q.price || null
+    const opp = isBuy ? ask1 : bid1
+    const own = isBuy ? bid1 : ask1
+    return (m === 'opp' ? opp ?? own : own ?? opp) ?? (q.price || null)
+  }
+  useEffect(() => {
+    if (!follow || !isLimit) return
+    const p = pickPrice(mode)
+    if (p) setPrice(p.toFixed(2))
+  }, [follow, mode, isLimit, ask1, bid1, q?.price, q?.auction?.price, q?.symbol, side])
   const pxNum = isLimit ? Number(price) || 0 : (isBuy ? ask1 ?? q?.up_limit : bid1 ?? q?.dn_limit) ?? 0
   const avail = account?.available ?? 0
   const step = isUS ? 1 : 100
@@ -132,6 +155,36 @@ function OrderTab({ side }: { side: 'BUY' | 'SELL' }) {
   const maxQ = isBuy ? maxBuy : maxSell
   const nQty = Math.max(0, Math.floor(Number(qty) || 0))
   const est = pxNum * nQty
+
+  // 下单前预估：可立即成交数量、均价、滑点、费用；不能下单时给出原因
+  useEffect(() => {
+    if (!q || nQty <= 0 || (isLimit && !(Number(price) > 0))) { setPv(null); setPvErr(''); return }
+    let live = true
+    const t = window.setTimeout(() => {
+      api.x<Preview>('order_preview', { symbol: sym, side, type: otype, price: isLimit ? price : '', qty: nQty })
+        .then((r) => { if (live) { setPv(r); setPvErr('') } })
+        .catch((e) => { if (live) { setPv(null); setPvErr(e?.message ?? String(e)) } })
+    }, 250)
+    return () => { live = false; window.clearTimeout(t) }
+  }, [sym, side, otype, price, nQty, ask1, bid1, q?.auction?.price, account?.available])
+
+  let pvText = '--'
+  let pvTitle = '输入价格和数量后显示'
+  if (pvErr) { pvText = pvErr; pvTitle = pvErr }
+  else if (pv) {
+    const slip = pv.slippage === null ? '' : ` 滑${(pv.slippage / 100).toFixed(2)}%`
+    const fee = pv.fees >= 100 ? pv.fees.toFixed(0) : pv.fees.toFixed(pv.fees >= 10 ? 1 : 2)
+    pvText = pv.available > 0
+      ? `${fmt.int(pv.available)}股 均${pv.avg?.toFixed(2) ?? '--'}${slip} 费${fee}${pv.available < pv.qty ? ' 余挂单' : ''}`
+      : (pv.note || '暂无对手盘，挂单排队')
+    pvTitle = [
+      `立即可成交 ${fmt.int(pv.available)} / ${fmt.int(pv.qty)} 股`,
+      pv.avg ? `成交均价 ${pv.avg}` : '',
+      pv.slippage !== null ? `相对对手价滑点 ${(pv.slippage / 100).toFixed(3)}%` : '',
+      `费用（佣金、印花税、过户费）${pv.fees.toFixed(2)} 元`,
+      pv.note,
+    ].filter(Boolean).join('\n')
+  }
 
   const frac = (f: number) => {
     if (maxQ <= 0) { setQty('0'); return }
@@ -167,9 +220,12 @@ function OrderTab({ side }: { side: 'BUY' | 'SELL' }) {
     if (q.surveillance && q.surveillance.level >= 2 && isBuy) warn = `监管警示：${q.name} 处于${q.surveillance.cn}状态，可能收到关注函或被停牌核查。`
   }
 
-  const submit = async () => {
+  const submit = async (pxOverride?: number) => {
+    const ot: OrderType = pxOverride !== undefined ? 'LIMIT' : otype
+    const lim = ot === 'LIMIT'
+    const px = pxOverride ?? Number(price)
     if (!q) { await alert('请先输入证券代码。', { icon: 'warn' }); return }
-    if (isLimit && !(Number(price) > 0)) { await alert('请输入有效的委托价格。', { icon: 'warn' }); return }
+    if (lim && !(px > 0)) { await alert('请输入有效的委托价格。', { icon: 'warn' }); return }
     if (nQty <= 0) { await alert(`请输入${isBuy ? '买入' : '卖出'}数量。`, { icon: 'warn' }); return }
     if (confirmOrders) {
       const ok = await confirm(
@@ -178,10 +234,10 @@ function OrderTab({ side }: { side: 'BUY' | 'SELL' }) {
             <tr><td>操作类别：</td><td className={isBuy ? 'up' : 'blue'}><b>{isBuy ? '买入' : '卖出'}</b></td></tr>
             <tr><td>证券代码：</td><td>{q.code}</td></tr>
             <tr><td>证券名称：</td><td>{q.name}</td></tr>
-            <tr><td>委托方式：</td><td>{ORDER_TYPE_CN[otype]}</td></tr>
-            <tr><td>委托价格：</td><td>{isLimit ? Number(price).toFixed(2) : '市价'}</td></tr>
+            <tr><td>委托方式：</td><td>{ORDER_TYPE_CN[ot]}</td></tr>
+            <tr><td>委托价格：</td><td>{lim ? px.toFixed(2) : '市价'}</td></tr>
             <tr><td>委托数量：</td><td>{nQty} 股</td></tr>
-            <tr><td>预估金额：</td><td>{isUS ? '$' : '¥'}{fmt.cash(est)}</td></tr>
+            <tr><td>预估金额：</td><td>{isUS ? '$' : '¥'}{fmt.cash(lim ? px * nQty : est)}</td></tr>
           </tbody>
           <tfoot><tr><td colSpan={2} className="cf-q">您是否确认以上{isBuy ? '买入' : '卖出'}委托？</td></tr></tfoot>
         </table>,
@@ -191,10 +247,12 @@ function OrderTab({ side }: { side: 'BUY' | 'SELL' }) {
     }
     setBusy(true)
     try {
-      const r = await api.order({ symbol: sym, side, type: otype, price: isLimit ? Number(price) : null, qty: nQty })
+      const r = await api.order({ symbol: sym, side, type: ot, price: lim ? px : null, qty: nQty })
       const o = r.order
-      toast(isBuy ? 'buy' : 'sell', '委托已提交', `${o?.name ?? q.name} ${isBuy ? '买入' : '卖出'} ${nQty} 股${o?.oid ? `，合同编号 ${o.oid}` : ''}${o?.msg ? `（${o.msg}）` : ''}`)
-      setQty('')
+      const rest = o && typeof o.filled === 'number' && o.filled < nQty && (o.status === '已报' || o.status === '部成' || o.status === '暂存')
+        ? (o.filled > 0 ? `，已成交 ${o.filled} 股，余量挂单` : '，未立即成交，挂单排队') : ''
+      toast(isBuy ? 'buy' : 'sell', '委托已提交', `${o?.name ?? q.name} ${isBuy ? '买入' : '卖出'} ${nQty} 股${o?.oid ? `，合同编号 ${o.oid}` : ''}${rest}${o?.msg ? `（${o.msg}）` : ''}`)
+      if (!orderPrefs.keepQty) setQty('')
       refreshTrading()
       refreshWorkbench()
       if (o?.status === '暂存' && status?.phase === 'PRE_OPEN') setRtab('orders')
@@ -254,16 +312,30 @@ function OrderTab({ side }: { side: 'BUY' | 'SELL' }) {
               className="ot-in num"
               value={isLimit ? price : '市价'}
               disabled={!isLimit}
-              onChange={(e) => setPrice(e.target.value.replace(/[^\d.]/g, ''))}
+              onChange={(e) => { setPrice(e.target.value.replace(/[^\d.]/g, '')); setFollow(false) }}
               inputMode="decimal"
               aria-label="委托价格"
             />
             <span className="ot-arr">
-              <button type="button" tabIndex={-1} disabled={!isLimit} onClick={() => setPrice(((Number(price) || q?.price || 0) + 0.01).toFixed(2))}>▲</button>
-              <button type="button" tabIndex={-1} disabled={!isLimit} onClick={() => setPrice(Math.max(0.01, (Number(price) || q?.price || 0) - 0.01).toFixed(2))}>▼</button>
+              <button type="button" tabIndex={-1} disabled={!isLimit} onClick={() => { setPrice(((Number(price) || q?.price || 0) + 0.01).toFixed(2)); setFollow(false) }}>▲</button>
+              <button type="button" tabIndex={-1} disabled={!isLimit} onClick={() => { setPrice(Math.max(0.01, (Number(price) || q?.price || 0) - 0.01).toFixed(2)); setFollow(false) }}>▼</button>
             </span>
           </span>
         </label>
+        <div className="ot-row ot-lim">
+          <span className="ot-k" />
+          <span className="ot-v ot-pm">
+            {(['opp', 'last', 'own'] as PriceMode[]).map((m) => (
+              <button type="button" key={m} tabIndex={-1} disabled={!isLimit} title={PM_TIP[m]}
+                className={`ot-link ${follow && isLimit && mode === m ? 'on' : ''}`}
+                onClick={() => { setMode(m); setFollow(true) }}>{PM_CN[m]}</button>
+            ))}
+            <span className={`ot-follow ${follow && isLimit ? 'on' : ''}`}
+              title={follow ? '价格随盘口自动更新；手动改价或点选价位后停止跟随' : '已手动定价；点左侧任一价格恢复跟随盘口'}>
+              {follow && isLimit ? '跟价' : '手动'}
+            </span>
+          </span>
+        </div>
         <div className="ot-row">
           <span className="ot-k">{isBuy ? '可买(股)' : '可卖(股)'}</span>
           <span className="ot-v num">
@@ -298,15 +370,22 @@ function OrderTab({ side }: { side: 'BUY' | 'SELL' }) {
           </span>
         </div>
         <div className="ot-row"><span className="ot-k">预估金额</span><span className="ot-v num">{isUS ? '$' : '¥'}{fmt.cash(est)}{isUS && est > 0 ? `（≈¥${fmt.cash(est * fx)}）` : ''}</span></div>
+        <div className="ot-row ot-lim">
+          <span className="ot-k">预计成交</span>
+          <span className={`ot-v num ot-pv ${pvErr ? 'err' : ''}`} title={pvTitle}>{pvText}</span>
+        </div>
         {warn && <div className="ot-warn">{warn}</div>}
         <div className="ot-btns">
           <button type="submit" className={`ot-go ${isBuy ? 'buy' : 'sell'}`} disabled={busy || !!blocked}>
             {blocked ? '停牌' : isBuy ? '买入' : '卖出'}
           </button>
-          <button type="button" className="btn" onClick={() => { setQty(''); if (q) setPrice(q.price.toFixed(2)) }}>重填</button>
+          <button type="button" className="btn" onClick={() => { setQty(''); setMode(orderPrefs.priceMode); setFollow(true) }}>重填</button>
         </div>
       </form>
-      <MiniBook onPick={(p) => { setOtype('LIMIT'); setPrice(p.toFixed(2)) }} />
+      <MiniBook
+        onPick={(p) => { setOtype('LIMIT'); setPrice(p.toFixed(2)); setFollow(false) }}
+        onQuick={orderPrefs.dblClick ? (p) => { setOtype('LIMIT'); setPrice(p.toFixed(2)); setFollow(false); if (!busy) void submit(p) } : undefined}
+      />
       <div className="ot-right">
         <AssetLine />
         <div className="ot-rtabs">
@@ -325,14 +404,15 @@ function OrderTab({ side }: { side: 'BUY' | 'SELL' }) {
 }
 
 /** 下单旁的五档行情 */
-function MiniBook({ onPick }: { onPick: (p: number) => void }) {
+function MiniBook({ onPick, onQuick }: { onPick: (p: number) => void; onQuick?: (p: number) => void }) {
   const { quote, sym } = useSim()
   const q = quote && quote.symbol === sym ? quote : null
   const pc = q?.prev_close
   const sells: (Level | null)[] = [4, 3, 2, 1, 0].map((i) => q?.asks[i] ?? null)
   const buys: (Level | null)[] = [0, 1, 2, 3, 4].map((i) => q?.bids[i] ?? null)
   const row = (lbl: string, lv: Level | null, key: string) => (
-    <tr key={key} className={lv ? 'click' : ''} onClick={() => lv && onPick(lv.price)}>
+    <tr key={key} className={lv ? 'click' : ''} onClick={() => lv && onPick(lv.price)}
+      onDoubleClick={() => lv && onQuick?.(lv.price)} title={lv ? (onQuick ? '单击填价，双击按此价直接下单' : '单击填入价格') : undefined}>
       <td className="bk-l">{lbl}</td>
       <td className={`bk-p ${lv ? cls(lv.price, pc) : ''}`}>{lv ? lv.price.toFixed(2) : '--'}</td>
       <td className="bk-v">{lv ? lv.vol : ''}</td>

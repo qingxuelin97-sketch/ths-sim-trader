@@ -12,7 +12,7 @@ const SEP: Item = { sep: true }
 export function MenuBar() {
   const s = useSim()
   const {
-    status, account, workbench, sym, page, tradeOpen, confirmOrders, palette, watch,
+    status, account, workbench, sym, page, tradeOpen, confirmOrders, orderPrefs, setOrderPrefs, palette, watch,
     setBoard, openStock, backToList, setInfoTab, openTrade, setTradeOpen, openWin, setConfirmOrders, setPalette,
     ctl, confirm, toggleWatch, chartMode,
   } = s
@@ -41,6 +41,11 @@ export function MenuBar() {
     ['系统', [
       { label: '显示交易面板', key: 'F12', checked: tradeOpen, run: () => setTradeOpen(!tradeOpen) },
       { label: '下单前确认', checked: confirmOrders, run: () => setConfirmOrders(!confirmOrders) },
+      { label: '下单后保留数量', checked: orderPrefs.keepQty, run: () => setOrderPrefs({ keepQty: !orderPrefs.keepQty }) },
+      { label: '双击五档直接下单', checked: orderPrefs.dblClick, run: () => setOrderPrefs({ dblClick: !orderPrefs.dblClick }) },
+      { label: '默认委托价：对手价', checked: orderPrefs.priceMode === 'opp', run: () => setOrderPrefs({ priceMode: 'opp' }) },
+      { label: '默认委托价：最新价', checked: orderPrefs.priceMode === 'last', run: () => setOrderPrefs({ priceMode: 'last' }) },
+      { label: '默认委托价：本方价', checked: orderPrefs.priceMode === 'own', run: () => setOrderPrefs({ priceMode: 'own' }) },
       SEP,
       { label: '红涨绿跌', checked: palette === 'cn', run: () => setPalette('cn') },
       { label: '绿涨红跌', checked: palette === 'us', run: () => setPalette('us') },

@@ -66,6 +66,7 @@ export interface Sim {
   toasts: Toast[]
   palette: ColorPalette
   confirmOrders: boolean
+  orderPrefs: OrderPrefs
   spriteSeed: string | null
   chartKeys: MutableRefObject<((key: string) => boolean) | null>
   // ---- actions
@@ -99,6 +100,7 @@ export interface Sim {
   removeWatch: (s: string) => void
   setPalette: (p: ColorPalette) => void
   setConfirmOrders: (v: boolean) => void
+  setOrderPrefs: (p: Partial<OrderPrefs>) => void
   openSprite: (seed: string) => void
   closeSprite: () => void
   /** 兼容旧组件：打开交易面板并填好股票/方向/价格/数量 */
@@ -118,7 +120,12 @@ const LS_PALETTE = 'sim.palette.v3'
 const LS_UI = 'sim.ui.v4'
 const DEFAULT_WATCH = ['sh600519', 'sz300750', 'sh688981', 'bj920799', 'sz000001', 'sz002594', 'sz002024', 'usNVDA', 'usAAPL', 'usTSLA']
 
-interface UiSaved { tradeOpen?: boolean; confirmOrders?: boolean; chartMode?: ChartMode; board?: Board }
+/** 下单习惯：默认委托价（对手价/最新价/本方价）、下单后保留数量、双击五档直接下单 */
+export type PriceMode = 'opp' | 'last' | 'own'
+export interface OrderPrefs { priceMode: PriceMode; keepQty: boolean; dblClick: boolean }
+const DEFAULT_ORDER_PREFS: OrderPrefs = { priceMode: 'opp', keepQty: true, dblClick: false }
+
+interface UiSaved { tradeOpen?: boolean; confirmOrders?: boolean; chartMode?: ChartMode; board?: Board; orderPrefs?: Partial<OrderPrefs> }
 function loadUi(): UiSaved {
   try { return JSON.parse(localStorage.getItem(LS_UI) || '{}') || {} } catch { return {} }
 }
@@ -155,6 +162,7 @@ export function SimProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([])
   const [palette, setPaletteState] = useState<ColorPalette>(() => (localStorage.getItem(LS_PALETTE) === 'us' ? 'us' : 'cn'))
   const [confirmOrders, setConfirmOrdersState] = useState<boolean>(saved.confirmOrders ?? true)
+  const [orderPrefs, setOrderPrefsState] = useState<OrderPrefs>({ ...DEFAULT_ORDER_PREFS, ...(saved.orderPrefs ?? {}) })
   const [spriteSeed, setSpriteSeed] = useState<string | null>(null)
 
   const sock = useRef<ReturnType<typeof openSocket> | null>(null)
@@ -183,8 +191,8 @@ export function SimProvider({ children }: { children: ReactNode }) {
   }, [palette])
 
   useEffect(() => {
-    try { localStorage.setItem(LS_UI, JSON.stringify({ tradeOpen, confirmOrders, chartMode, board })) } catch { /* ignore */ }
-  }, [tradeOpen, confirmOrders, chartMode, board])
+    try { localStorage.setItem(LS_UI, JSON.stringify({ tradeOpen, confirmOrders, chartMode, board, orderPrefs })) } catch { /* ignore */ }
+  }, [tradeOpen, confirmOrders, chartMode, board, orderPrefs])
 
   // ------------------------------------------------------------------ notifications
   const toast = useCallback((kind: ToastKind, title: string, text?: string) => {
@@ -507,6 +515,7 @@ export function SimProvider({ children }: { children: ReactNode }) {
 
   const setPalette = useCallback((p: ColorPalette) => setPaletteState(p), [])
   const setConfirmOrders = useCallback((v: boolean) => setConfirmOrdersState(v), [])
+  const setOrderPrefs = useCallback((p: Partial<OrderPrefs>) => setOrderPrefsState((o) => ({ ...o, ...p })), [])
   const openSprite = useCallback((seed: string) => setSpriteSeed(seed), [])
   const closeSprite = useCallback(() => setSpriteSeed(null), [])
 
@@ -517,11 +526,11 @@ export function SimProvider({ children }: { children: ReactNode }) {
   const value: Sim = {
     status, account, workbench, reg, breadth, conn, orders, fills, rowMap, sym, quote: q, ticks, minute: mn, watch,
     page, chartMode, infoTab, board, sort, desc, selIndex, table, tradeOpen, tradeTab, draft, windows, msg, toasts,
-    palette, confirmOrders, spriteSeed, chartKeys,
+    palette, confirmOrders, orderPrefs, spriteSeed, chartKeys,
     setSym, openStock, backToList, setChartMode, setInfoTab, setBoard, setSort, setSelIndex, stepStock,
     openTrade, setTradeOpen, setTradeTab, fillPrice, openWin, closeWin, focusWin, setWinTab,
     alert, confirm, toast, dismiss, ctl, refreshTrading, refreshWorkbench, refreshReg,
-    toggleWatch, addWatch, removeWatch, setPalette, setConfirmOrders, openSprite, closeSprite, openTradeFor,
+    toggleWatch, addWatch, removeWatch, setPalette, setConfirmOrders, setOrderPrefs, openSprite, closeSprite, openTradeFor,
   }
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>
 }
