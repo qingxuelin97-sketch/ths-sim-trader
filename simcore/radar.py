@@ -26,6 +26,7 @@ WALL_MIN_AMT = 300_000.0   # 且金额 ≥ 30 万元
 ABSORB_MULT = 3.0          # 5 分钟内在同一价位成交量 ≥ 当前显示量 3 倍 → 持续承接/持续出货（疑似冰山）
 CVD_WINDOW = 1800.0        # 主动买卖差（CVD）观察窗口 30 分钟
 CVD_RATIO = 0.10           # |CVD| / 成交量 ≥ 10% 视为方向明显
+MIN_CVD_MIN = 10           # 连续竞价开始 10 分钟后才判断量价背离（开盘头几分钟数据太少）
 PRICE_MOVE = 0.003         # 同期价格变动 ≥ 0.3% 才谈背离
 BIG_TRADE_AMT = 1_000_000  # 超大单：单笔主动成交 ≥ 100 万元
 PULL_SEC = 60.0            # 大单墙出现后 60 秒内消失且成交不足 30% → 闪撤
@@ -130,7 +131,11 @@ def orderflow(eng: "SimEngine", sym: str) -> dict[str, Any]:
     p_first = tw[0][1] if tw else m.last_or_prev()
     p_now = m.last_or_prev()
     move = p_now / p_first - 1.0 if p_first else 0.0
-    if move <= -PRICE_MOVE and cvd_ratio >= CVD_RATIO:
+    traded_min = max(0.0, (min(m.t, R.T_1500) - R.T_0930) / 60.0)     # continuous trading so far
+    if traded_min < MIN_CVD_MIN:
+        div, div_cn = "INSUFFICIENT", f"连续竞价不足 {MIN_CVD_MIN} 分钟，暂不判断量价背离"
+        cvd_ratio_for_guess = 0.0
+    elif move <= -PRICE_MOVE and cvd_ratio >= CVD_RATIO:
         div, div_cn = "BULLISH_ABSORPTION", "底背离：价格下跌但主动买入占优（疑似有资金在低位承接）"
     elif move >= PRICE_MOVE and cvd_ratio <= -CVD_RATIO:
         div, div_cn = "BEARISH_DISTRIBUTION", "顶背离：价格上涨但主动卖出占优（疑似边拉边出）"
@@ -140,6 +145,8 @@ def orderflow(eng: "SimEngine", sym: str) -> dict[str, Any]:
         div, div_cn = "ALIGNED_BEAR", "量价同向：主动卖出压低价格"
     else:
         div, div_cn = "NEUTRAL", "多空均衡"
+    if traded_min >= MIN_CVD_MIN:
+        cvd_ratio_for_guess = cvd_ratio
 
     big = [(t, p, q, s) for t, p, q, s in _tape(m, 600.0) if _amt(m, p, q) >= BIG_TRADE_AMT]
     big_net = sum(_amt(m, p, q) * s for _, p, q, s in big)
@@ -152,8 +159,8 @@ def orderflow(eng: "SimEngine", sym: str) -> dict[str, Any]:
     pulls = [e for e in mem.events if m.t - e["t"] <= 600]
     r5 = (p_now / _price_ago(m, 300.0) - 1.0) if _price_ago(m, 300.0) else 0.0
     cands: list[tuple[int, str, str]] = []
-    sp = 1 + int(bid_abs) + int(cvd_ratio >= CVD_RATIO) if ask_wall else 0
-    sd = 1 + int(ask_abs) + int(cvd_ratio <= -CVD_RATIO) if bid_wall else 0
+    sp = 1 + int(bid_abs) + int(cvd_ratio_for_guess >= CVD_RATIO) if ask_wall else 0
+    sd = 1 + int(ask_abs) + int(cvd_ratio_for_guess <= -CVD_RATIO) if bid_wall else 0
     if sp >= 2 and sp >= sd:
         cands.append((sp, "疑似压单吸筹", "上方大卖单压着价格，下方却一直有人接（卖墙不动、主动买入或买一持续成交）"))
     if sd >= 2 and sd > sp:
@@ -180,7 +187,7 @@ def orderflow(eng: "SimEngine", sym: str) -> dict[str, Any]:
         "symbol": sym, "name": m.spec.name, "time": R.clock_str(m.t),
         "walls": [{k: v for k, v in w.items() if k != "_key"} for w in walls],
         "absorption": absorb,
-        "cvd": {"window_min": int(CVD_WINDOW / 60), "buy": buy, "sell": sell, "ratio": round(cvd_ratio, 3),
+        "cvd": {"window_min": int(min(CVD_WINDOW / 60, traded_min)), "buy": buy, "sell": sell, "ratio": round(cvd_ratio, 3),
                 "price_move_pct": round(move * 100, 2), "divergence": div, "divergence_cn": div_cn},
         "big_trades": {"count": len(big), "net_amount": round(big_net, 0), "threshold": BIG_TRADE_AMT},
         "events": list(reversed(mem.events[-10:])),
@@ -313,7 +320,7 @@ def hunter(eng: "SimEngine", limit: int = 50) -> dict[str, Any]:
             today = {"open": m.open / 100.0, "high": (m.high or m.open) / 100.0, "low": (m.low or m.open) / 100.0,
                      "close": c}
         sig = _daily_signals(m.history, today, vr if elapsed >= 30 else 0.0) + _lhb_signal(eng, sym)
-        if m.phase == "CONTINUOUS" or m.open is not None:
+        if elapsed >= 30:                         # 盘口与 CVD 信号同样在开盘半小时后才计入
             of = orderflow(eng, sym)
             g = of["guess"][0]["label"]
             if g != "未见明显主力手法":

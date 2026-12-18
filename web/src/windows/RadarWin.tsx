@@ -66,7 +66,7 @@ export function RadarWin() {
             </tbody>
           </table>
         </Group>
-        <Group title={`主动买卖差 CVD（近 ${d.cvd.window_min} 分钟）`}>
+        <Group title={`主动买卖差 CVD（近 ${d.cvd.window_min} 分钟，最长 30 分钟）`}>
           <table className="ip-kv num">
             <tbody>
               <tr><td className="g-k">主动买入</td><td className="up">{lots(d.cvd.buy)}</td></tr>
