@@ -58,9 +58,7 @@ def quote(eng: SimEngine, sym: str, levels: int = 5) -> dict[str, Any]:
     ind_p, ind_v, ind_imb = m.auction_indicative
     auction = m.phase in ("OPEN_AUCTION", "OPEN_AUCTION_NC", "CLOSE_AUCTION")
     price = (ind_p if (auction and ind_p) else last)
-    last_q = 0
-    for rec in itertools.islice(reversed(m.tape), 1):
-        last_q = rec[2]
+    last_q = (m.tape[-1][2] if m.tape else 0) if m.is_us else (m.prints[-1][3] if m.prints else 0)
     fs = m.spec.float_shares
     div = 1 if m.is_us else 100
     radar = eng.regulator.deviation_radar(m)
@@ -102,7 +100,7 @@ def quote(eng: SimEngine, sym: str, levels: int = 5) -> dict[str, Any]:
         "volume": m.volume // div, "amount": round(m.amount, 2), "avg_price": round(m.vwap(), 3),
         "turnover": round(m.volume / fs * 100, 3) if fs else 0.0, "vol_ratio": _vol_ratio(m),
         "amplitude": round(((m.high or pc) - (m.low or pc)) / pc * 100, 2),
-        "outer": m.outer // div, "inner": m.inner // div, "last_qty": last_q // div,
+        "outer": m.outer // div, "inner": m.inner // div, "last_qty": last_q / div,
         "weibi": weibi, "weicha": weicha,
         "bids": bids_out,
         "asks": asks_out,
@@ -163,6 +161,10 @@ def book_l2(eng: SimEngine, sym: str) -> dict[str, Any]:
 
 def ticks(eng: SimEngine, sym: str, n: int = 80) -> list[dict[str, Any]]:
     m = eng.markets[sym]
+    if not m.is_us:
+        return [{"time": R.clock_str(t), "price": _p(p), "vol": qty / 100,
+                 "dir": "B" if net > 0 else ("S" if net < 0 else ""), "amt": cents / 100}
+                for _, t, p, qty, net, cents in itertools.islice(reversed(m.prints), n)]
     div = 1 if m.is_us else 100
     out = []
     for rec in itertools.islice(reversed(m.tape), n):
@@ -390,11 +392,15 @@ def account(eng: SimEngine) -> dict[str, Any]:
                     "locked": h.new, "frozen": h.frozen, "cost": round(cost_native, 3), "price": p_native,
                     "value": round(val, 2), "pnl": round(val - h.cost, 2),
                     "pnl_pct": round((p_cny / cost_cny - 1) * 100, 2) if cost_cny else 0.0,
-                    "today_pnl": round(h.total * (p_native - m.prev_close / 100.0) * m.fx_rate, 2)})
-    equity = u.cash + mv
+                    "today_pnl": round(val + h.net_cash_today - (h.total - h.bought_today + h.sold_today)
+                                       * m.prev_close / 100.0 * m.fx_rate, 2)})
+    equity = eng.prof.equity()
+    stmt = eng.prof.statement
     return {"cash": round(u.cash, 2), "available": round(u.free_cash, 2), "frozen": round(u.frozen_cash, 2),
-            "market_value": round(mv, 2), "equity": round(equity, 2), "initial": eng.user_initial,
-            "total_pnl": round(equity - eng.user_initial, 2), "fees": round(u.fees_paid, 2), "positions": pos,
+            "market_value": round(mv, 2), "equity": round(equity, 2), "initial": stmt.basis,
+            "role": eng.active_role, "sequence": stmt.sequence,
+            "today_pnl": round(equity - stmt.net_subscriptions - stmt.day_start, 2),
+            "total_pnl": round(stmt.profit(equity), 2), "fees": round(u.fees_paid, 2), "positions": pos,
             "reg_level": eng.regulator.level_of("U")}
 
 

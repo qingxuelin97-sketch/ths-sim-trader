@@ -17,6 +17,7 @@ import argparse
 import glob
 import json
 import statistics
+import subprocess
 import sys
 from pathlib import Path
 
@@ -39,7 +40,26 @@ def bucket(r: float) -> str:
     return "other"
 
 
-def real_days() -> list[dict]:
+def _bars(pages_ref: str | None):
+    if pages_ref:
+        # Read an immutable Pages snapshot without replacing a local market cache.
+        import re
+        if not re.fullmatch("[a-fA-F0-9]{40}", pages_ref):
+            raise ValueError("--pages-ref requires a full local commit SHA")
+        for i in range(64):
+            raw = subprocess.check_output(["git", "show", f"{pages_ref}:data/klines/shard_{i:02d}.json"], cwd=ROOT)
+            for sym, bars in json.loads(raw).items():
+                yield sym, [{"time": b[0], "close": b[4]} for b in bars]
+    else:
+        for f in glob.glob(str(ROOT / "data" / "universe" / "klines" / "*.json")):
+            path = Path(f)
+            try:
+                yield path.stem, json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+
+
+def real_days(pages_ref: str | None = None) -> list[dict]:
     idx = json.loads((ROOT / "data" / "universe" / "indices.json").read_text(encoding="utf-8"))
     uni = json.loads((ROOT / "data" / "universe" / "universe.json").read_text(encoding="utf-8"))
     F = uni["fields"]
@@ -50,14 +70,9 @@ def real_days() -> list[dict]:
         return {b["time"]: b["close"] / a["close"] - 1 for a, b in zip(rows, rows[1:])}
     sse, cyb = ret_map("sh000001"), ret_map("sz399006")
     per_day: dict[str, list] = {}
-    for f in glob.glob(str(ROOT / "data" / "universe" / "klines" / "*.json")):
-        sym = Path(f).stem
+    for sym, bars in _bars(pages_ref):
         b_ = board.get(sym)
         if b_ is None:
-            continue
-        try:
-            bars = json.loads(Path(f).read_text(encoding="utf-8"))
-        except Exception:
             continue
         prev_ld = prev_lu = False
         for a, b in zip(bars, bars[1:]):
@@ -128,6 +143,8 @@ def sim_days(days: int, seed: int) -> list[dict]:
 
 
 def table(rows: list[dict], title: str) -> None:
+    if not rows:
+        raise SystemExit("没有可用样本，请检查日 K 缓存、Pages 快照和日期范围")
     print(title)
     print(f"{'上证区间':>14s} {'天数':>4s} {'上涨占比':>8s} {'等权均值':>8s} {'截面sd':>7s} {'涨停':>6s} {'跌停':>6s}")
     for lo, hi in BUCKETS:
@@ -140,6 +157,8 @@ def table(rows: list[dict], title: str) -> None:
     print(f"{'all':>14s} {len(rows):4d} {statistics.mean(x['up'] for x in rows) * 100:7.0f}% "
           f"{statistics.mean(x['mean'] for x in rows) * 100:7.2f}% {statistics.mean(x['sd'] for x in rows) * 100:6.2f}% "
           f"{statistics.mean(x['lu'] for x in rows):6.0f} {statistics.mean(x['ld'] for x in rows):6.0f}")
+    for k in ("lu", "ld", "main_gt5", "main_gt7", "sd"):
+        print(f"{k}: {statistics.mean(x[k] for x in rows):.6f}")
 
 
 def main() -> None:
@@ -147,13 +166,15 @@ def main() -> None:
     ap.add_argument("--days", type=int, default=10)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--real", action="store_true")
+    ap.add_argument("--since", default="", help="first historical trading day, YYYY-MM-DD")
+    ap.add_argument("--pages-ref", help="read real K-lines from a local gh-pages commit (full SHA)")
     ap.add_argument("--table", nargs="*", help="JSON-lines files of simulated days to tabulate")
     args = ap.parse_args()
     if args.real:
-        table(real_days(), "真实（近 250 个交易日）")
+        table([x for x in real_days(args.pages_ref) if x["date"] >= args.since], "历史日 K")
         return
     if args.table:
-        rows = [json.loads(ln) for f in args.table for ln in Path(f).read_text().splitlines() if ln.strip()]
+        rows = [json.loads(ln) for f in args.table for ln in Path(f).read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
         table(rows, f"模拟（{len(rows)} 天）")
         return
     for d in sim_days(args.days, args.seed):

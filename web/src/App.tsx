@@ -161,6 +161,7 @@ export function App() {
   return (
     <SimProvider>
       <Shell />
+      {boot.saveError && <div className="save-error" role="alert" title={boot.saveError}>无法保存进度，请检查浏览器存储权限和剩余空间</div>}
     </SimProvider>
   )
 }

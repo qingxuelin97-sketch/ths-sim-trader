@@ -279,6 +279,30 @@ def _load_real_targets() -> dict:
 
 
 REAL_TARGETS = _load_real_targets()
+
+
+def _print_rates():
+    """Cached quote-feed observations, in published prints per minute."""
+    import json
+    from pathlib import Path
+    from statistics import median
+
+    cache = Path(__file__).resolve().parent.parent / "data" / "market_cache"
+    rates = {}
+    for path in cache.glob("vol_profile_*.json"):
+        try:
+            row = json.loads(path.read_text(encoding="utf-8"))
+            rate = float(row["real_trades_per_min"])
+            if 0 < rate <= 60:
+                rates[row["symbol"]] = rate
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    # ASSUMPTION: stocks without a tape sample use the cross-sectional median.
+    return rates, median(rates.values()) if rates else 16.68
+
+
+PRINTS_PER_MIN, DEFAULT_PRINTS_PER_MIN = _print_rates()
+
 _pooled = REAL_TARGETS.get("intraday_pooled", {})
 INTRADAY_VOL_SHARE = _pooled.get("vol_share") or _VOL_SHARE_FALLBACK
 INTRADAY_ABSR = _pooled.get("absr_over_range") or _ABSR_FALLBACK

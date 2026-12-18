@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+from datetime import datetime
 import math
 import statistics
 from typing import TYPE_CHECKING, Any, Optional
@@ -57,6 +58,15 @@ class AlgoBook:
         self._last_eval = -1e9
 
     # ------------------------------------------------------------------ helpers
+    def active_symbols(self) -> set[str]:
+        symbols = set()
+        for task in self.tasks.values():
+            if task["status"] in LIVE:
+                symbols.add(task["symbol"])
+                if task["kind"] == "PAIRS":
+                    symbols.add(task["params"]["symbol_b"])
+        return symbols
+
     def _m(self, sym: str):
         return self.eng.markets.get(sym) or self.eng.ensure_l1(sym)
 
@@ -141,23 +151,46 @@ class AlgoBook:
         m = self._m(sym)
         if m is None:
             raise ValueError("该股票不在模拟股票池中")
-        side = BUY if str(a.get("side", "BUY")).upper() in ("BUY", "B", "买入") else SELL
+        raw_side = str(a.get("side", "BUY")).upper()
+        if raw_side not in ("BUY", "B", "买入", "SELL", "S", "卖出"):
+            raise ValueError("请选择买入或卖出")
+        side = BUY if raw_side in ("BUY", "B", "买入") else SELL
         if kind in ("OCO", "TRAILING_STOP"):
             side = SELL
         if kind in ("TRAILING_BUY", "BOARD"):
             side = BUY
-        qty = int(a.get("qty") or 0)
-        if kind in ("OCO", "TRAILING_STOP") and qty <= 0:
+        qty = int(str(a.get("qty") or 0))
+        if kind in ("OCO", "TRAILING_STOP") and qty == 0:
             qty = self._held(sym)[0]
         if kind not in ("GRID", "PAIRS") and qty <= 0:
             raise ValueError("请填写数量")
-        f = lambda k, d=None: (float(a[k]) if a.get(k) not in (None, "") else d)
+        if side == BUY and qty > 0 and round_lots(m.spec.board, qty) != qty:
+            raise ValueError("买入总量不符合该板块的申报单位")
+        days = int(a["days"]) if a.get("days") not in (None, "") else 1
+        if not 1 <= days <= 30:
+            raise ValueError("有效天数应在 1 至 30 之间")
+
+        def f(k, d=None):
+            value = float(a[k]) if a.get(k) not in (None, "") else d
+            if value is not None and not math.isfinite(value):
+                raise ValueError("请填写有效数字")
+            return value
         p: dict[str, Any] = {}
         if kind == "CONDITIONAL":
             p = {"op": str(a.get("op", "GTE")).upper(), "trigger": f("trigger"), "pct": f("pct"),
                  "at": a.get("at") or None, "limit": f("limit")}
-            if p["trigger"] is None and p["pct"] is None and not p["at"]:
-                raise ValueError("条件单需要触发价、涨跌幅或时间")
+            if sum(p[k] is not None for k in ("trigger", "pct", "at")) != 1:
+                raise ValueError("触发价、涨跌幅和时间只能选择一个")
+            if p["op"] not in ("GTE", "LTE"):
+                raise ValueError("请选择有效的触发方向")
+            if p["at"]:
+                try:
+                    at = datetime.strptime(str(p["at"]), "%H:%M").strftime("%H:%M")
+                except ValueError:
+                    raise ValueError("时间格式应为 HH:MM") from None
+                if not ("09:30" <= at < "11:30" or "13:00" <= at < "14:57"):
+                    raise ValueError("定时下单请选择连续竞价时段")
+                p["at"] = at
         elif kind == "OCO":
             p = {"take": f("take"), "stop": f("stop")}
             if p["take"] is None or p["stop"] is None or p["take"] <= p["stop"]:
@@ -165,26 +198,42 @@ class AlgoBook:
         elif kind in ("TRAILING_STOP", "TRAILING_BUY"):
             p = {"pct": f("pct", 3.0), "activate": f("activate"), "extreme": None}
         elif kind in ("TWAP", "VWAP"):
-            mins = max(1.0, f("minutes", 30.0))
-            p = {"start": m.t, "end": min(R.T_1457 - 30, m.t + mins * 60.0), "slices": int(a.get("slices") or 10),
+            if not 1 <= int(a.get("slices", 10)) <= 1000:
+                raise ValueError("分片数量应在 1 至 1000 之间")
+            mins = f("minutes", 30.0)
+            start = max(m.t, R.T_0930)
+            if mins < 1 or start >= R.T_1457 - 30:
+                raise ValueError("分片时长至少 1 分钟，请在 14:56:30 前创建")
+            p = {"start": start, "end": min(R.T_1457 - 30, start + mins * 60.0), "slices": int(a.get("slices") or 10),
                  "limit": f("limit"), "done_slices": 0}
         elif kind == "POV":
-            p = {"rate": max(0.01, min(0.30, f("rate", 10.0) / 100.0)), "limit": f("limit"), "vol0": m.volume}
+            rate = f("rate", 10.0)
+            if not 1 <= rate <= 30:
+                raise ValueError("参与率应在 1% 至 30% 之间")
+            p = {"rate": rate / 100.0, "limit": f("limit"), "vol0": m.volume}
         elif kind == "ICEBERG":
             disp = int(a.get("display") or 0)
             if f("price") is None or disp <= 0:
                 raise ValueError("冰山单需要限价和每次显示数量")
+            if side == BUY and round_lots(m.spec.board, disp) != disp:
+                raise ValueError("冰山显示量不符合该板块的申报单位")
             p = {"price": f("price"), "display": disp}
         elif kind == "SNIPER":
             p = {"limit": f("limit"), "min_lots": int(a.get("min_lots") or 10), "max_slice": int(a.get("max_slice") or qty),
-                 "until": m.t + max(1.0, f("minutes", 60.0)) * 60.0}
+                 "until": max(m.t, R.T_0930) + f("minutes", 60.0) * 60.0}
+            if p["min_lots"] <= 0 or p["max_slice"] <= 0 or f("minutes", 60.0) < 1:
+                raise ValueError("狙击数量与时长必须为正，时长至少 1 分钟")
             if p["limit"] is None:
                 raise ValueError("狙击需要限价")
         elif kind == "GRID":
-            anchor = f("anchor") or m.last_or_prev() / 100.0
+            anchor = f("anchor", m.last_or_prev() / 100.0)
             p = {"anchor": anchor, "step": max(0.2, f("step", 1.0)) / 100.0, "lot": int(a.get("lot") or 100),
                  "lower": f("lower", anchor * 0.85), "upper": f("upper", anchor * 1.15), "max_trades": int(a.get("max_trades") or 20),
                  "level": 0, "trades": 0}
+            if not 0 < p["lower"] < anchor < p["upper"] or f("step", 1.0) < 0.2:
+                raise ValueError("网格需满足 0 < 下限 < 锚定价 < 上限，格距至少 0.2%")
+            if p["lot"] <= 0 or round_lots(m.spec.board, p["lot"]) != p["lot"] or p["max_trades"] <= 0:
+                raise ValueError("请检查每格股数和交易次数")
         elif kind == "PAIRS":
             sym_b = R.normalize_symbol(str(a.get("symbol_b", "")))
             mb = self._m(sym_b)
@@ -195,12 +244,17 @@ class AlgoBook:
                 raise ValueError("历史数据不足，无法计算价差")
             p = {"symbol_b": sym_b, "name_b": mb.spec.name, "entry": f("entry", 2.0), "exit": f("exit", 0.5),
                  "amount": f("amount", 100_000.0), "mu": mu, "sd": sd, "state": 0}
+            if not 0 <= p["exit"] < p["entry"] or p["amount"] <= 0:
+                raise ValueError("配对入场阈值须大于回归阈值，金额须为正")
         elif kind == "BOARD":
             p = {"mode": str(a.get("mode", "SWEEP")).upper(), "trigger_pct": f("trigger_pct", 99.0),
                  "max_ask_lots": int(a.get("max_ask_lots") or 200), "min_seal_lots": int(a.get("min_seal_lots") or 2000)}
+        if any(p.get(k) is not None and p[k] <= 0 for k in ("price", "limit", "trigger", "take", "stop", "activate")):
+            raise ValueError("价格必须大于零")
+        if kind in ("TRAILING_STOP", "TRAILING_BUY") and not 0 < p["pct"] < 100:
+            raise ValueError("回落或反弹比例应在 0% 至 100% 之间")
         self._seq += 1
         tid = f"{self.prof.owner[2:]}{self._seq:03d}"
-        days = max(1, min(30, int(a.get("days") or 1)))
         t = {"id": tid, "kind": kind, "kind_cn": KINDS[kind], "symbol": sym, "name": m.spec.name,
              "side": "买入" if side == BUY else "卖出", "_side": side, "qty": qty, "params": p,
              "status": "等待触发" if kind in ("CONDITIONAL", "OCO", "TRAILING_STOP", "TRAILING_BUY", "SNIPER", "BOARD", "GRID", "PAIRS")
@@ -241,13 +295,16 @@ class AlgoBook:
             t["filled"] = self._child_filled(t)
 
     def end_of_day(self) -> None:
+        self._last_eval = -1e9  # the simulation clock returns to zero each morning
         for t in self.tasks.values():
             t["filled"] = self._child_filled(t)
             if t["status"] in LIVE and self.eng.day_index >= t["expire_day"]:
                 t["status"] = "已完成" if t["filled"] > 0 else "已过期"
                 self._log(t, "到期：当日收盘后失效")
             t["child_t"] = {}
-            if t["kind"] in ("TWAP", "VWAP") and t["status"] in LIVE:
+            if t["kind"] == "POV" and t["status"] in LIVE:
+                t["params"].update(vol0=0, prior_fills=t["filled"])
+            if t["kind"] in ("TWAP", "VWAP", "SNIPER") and t["status"] in LIVE:
                 t["status"] = "已完成" if t["filled"] else "已过期"
         done = [k for k, t in self.tasks.items() if t["status"] not in LIVE]
         for k in done[:-200]:
@@ -262,6 +319,11 @@ class AlgoBook:
             return
         q = self._qty(m, side, t["qty"])
         if q <= 0:
+            if side == SELL and self._held(m.sym)[0] and self.eng.day_index < t["expire_day"]:
+                if t.get("_wait_day") != self.eng.day_index:
+                    self._log(t, "持仓锁定或已冻结，等有可卖股份后重新检查触发条件")
+                    t["_wait_day"] = self.eng.day_index
+                return
             t["status"] = "失败"
             self._log(t, f"{why}，但没有可{'卖' if side == SELL else '买'}数量")
             return
@@ -377,8 +439,9 @@ class AlgoBook:
             t["status"] = "已完成"
             self._log(t, f"全部完成：成交 {done} 股")
             return
-        mkt = max(0, m.volume - p["vol0"] - done)            # other people's volume since start
-        want = min(t["qty"], int(mkt * p["rate"] / (1 - p["rate"]))) - done
+        prior = p.get("prior_fills", 0)
+        mkt = max(0, m.volume - p["vol0"] - (done - prior))
+        want = min(t["qty"], prior + int(mkt * p["rate"] / (1 - p["rate"]))) - done
         q = self._qty(m, t["_side"], want)
         if q <= 0:
             return
@@ -464,7 +527,7 @@ class AlgoBook:
     def _run_pairs(self, t: dict[str, Any], m) -> None:
         p = t["params"]
         mb = self.eng.markets.get(p["symbol_b"])
-        if mb is None or mb.phase != "CONTINUOUS":
+        if mb is None or mb.suspended or mb.phase != "CONTINUOUS":
             return
         if self._open_children(t):
             self._reap_ioc(t, m)
@@ -541,19 +604,19 @@ def smart_size(eng: "SimEngine", prof: "Profile", a: dict[str, Any]) -> dict[str
         raise ValueError("该股票不在模拟股票池中")
     entry = float(a.get("entry") or m.last_or_prev() / 100.0)
     stop = float(a.get("stop") or entry * 0.93)
-    if stop >= entry:
+    if not math.isfinite(stop) or not math.isfinite(entry) or not 0 < stop < entry:
         raise ValueError("止损价须低于买入价")
     risk_pct = max(0.1, min(5.0, float(a.get("risk_pct") or 1.0))) / 100.0
     max_pos_pct = max(1.0, min(100.0, float(a.get("max_pos_pct") or 20.0))) / 100.0
     adv_pct = max(0.1, min(20.0, float(a.get("adv_pct") or 2.0))) / 100.0
     acct = prof.account
-    prices = {s: mm.last_or_prev() / 100.0 * mm.fx_rate for s, mm in eng.markets.items()}
-    equity = acct.equity(prices) if hasattr(acct, "equity") else acct.cash
+    equity = max(0.0, prof.equity())
     fx = m.fx_rate
     by_risk = equity * risk_pct / ((entry - stop) * fx)
-    by_pos = equity * max_pos_pct / (entry * fx)
+    held = acct.holdings.get(sym)
+    by_pos = max(0.0, equity * max_pos_pct / (entry * fx) - (held.total if held else 0))
     by_liq = m.spec.adv_shares * adv_pct
-    by_cash = acct.free_cash / (entry * fx * 1.0005)
+    by_cash = max(0.0, acct.free_cash - (fx if m.is_us else eng.user_agents[sym].fees.commission_min)) / (entry * fx * 1.0005)
     cands = {"风险预算": by_risk, "单票仓位上限": by_pos, "流动性（日均成交量）": by_liq, "可用资金": by_cash}
     limit_by = min(cands, key=cands.get)
     q = round_lots(m.spec.board, min(cands.values()))
@@ -561,4 +624,4 @@ def smart_size(eng: "SimEngine", prof: "Profile", a: dict[str, Any]) -> dict[str
             "amount": round(q * entry * fx, 2), "risk_if_stopped": round(q * (entry - stop) * fx, 2),
             "limited_by": limit_by, "candidates": {k: int(v) for k, v in cands.items()},
             "equity": round(equity, 2),
-            "note": "风险预算 = 总资产 × 单笔风险比例 ÷ 每股止损距离；再受单票仓位、日均成交量占比和可用资金约束"}
+            "note": "风险预算按净资产计算，单票上限扣除已有持仓，另受日均成交量占比及可用资金约束"}

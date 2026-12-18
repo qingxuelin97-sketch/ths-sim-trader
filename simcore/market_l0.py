@@ -36,11 +36,12 @@ UNIVERSE_FILE = DATA_DIR / "universe" / "universe.json"
 
 # 消息跳变：到达率（每只股票每个交易日，热门股 ×3）、幅度 s.d. = 2.5σ、向上占比。
 # 到达率与向上占比由 tools/calib_breadth.py 用真实引擎对照真实日K标定（2026-07-06 起 113 个交易日）：
-# 跌停 26.5 家/日（主板新增 18.6）、涨停 70.5 家/日，截面标准差 3.0%。幅度 s.d. 仍是假设（ASSUMPTION）。
+# 跌停 26.4 家/日（主板新增 18.6）、涨停 70.5 家/日，截面标准差 3.0%。幅度 s.d. 仍是假设（ASSUMPTION）。
 JUMP_PER_DAY = 0.033
 JUMP_HOT_MULT = 3.0
 JUMP_SD_SIGMA = 2.5
-JUMP_UP_SHARE = 0.55
+JUMP_UP_SHARE = 0.65
+JUMP_DOWN_SCALE = 0.92  # 非对称消息冲击，按分板块新增跌停和主板大波动频率标定
 SESSION_SEC = R.T_1500 - R.T_0930          # 4 h of trading on the sim clock (lunch skipped)
 
 BOARD_CODE = {"MAIN": 0, "ST": 1, "STAR": 2, "CHINEXT": 3, "BSE": 4}
@@ -53,7 +54,7 @@ EVENT_UP = {"MAIN": 0.014, "ST": 0.012, "STAR": 0.017, "CHINEXT": 0.016, "BSE": 
 EVENT_DN = {"MAIN": 0.005, "ST": 0.010, "STAR": 0.010, "CHINEXT": 0.008, "BSE": 0.007}
 # fresh (non-continuation) down events are smaller: real main-board limit-down closes are 0.76% of
 # stock-days against 2.02% limit-up (asymmetric)
-DN_SIZE_SCALE = {"MAIN": 0.75, "ST": 0.85, "STAR": 0.9, "CHINEXT": 0.9, "BSE": 0.9}
+DN_SIZE_SCALE = {"MAIN": 0.75, "ST": 0.85, "STAR": 0.8, "CHINEXT": 0.8, "BSE": 0.9}
 EVENT_SIZE = {"MAIN": (0.03, 0.14), "ST": (0.03, 0.14), "STAR": (0.04, 0.17), "CHINEXT": (0.04, 0.17),
               "BSE": (0.04, 0.22)}
 CONT_UP = {"MAIN": 0.48, "ST": 0.38, "STAR": 0.40, "CHINEXT": 0.36, "BSE": 0.20}   # P(上涨事件 | 昨日涨停)
@@ -285,7 +286,7 @@ class WholeMarket:
         if jump.any():
             nj = int(jump.sum())
             # news jumps are skewed up in A shares (real limit-ups outnumber limit-downs ≈2.7:1)
-            sgn = np.where(rng.random(nj) < JUMP_UP_SHARE, 1.0, -1.0)
+            sgn = np.where(rng.random(nj) < JUMP_UP_SHARE, 1.0, -JUMP_DOWN_SCALE)
             dx[jump] += sgn * np.abs(rng.standard_normal(nj)) * JUMP_SD_SIGMA * self.sigma[jump]
             self.attention[jump] += 1.0
         self.x = np.where(rows, self.x + dx, self.x)

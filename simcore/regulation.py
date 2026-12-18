@@ -643,7 +643,7 @@ class Regulator:
             (sw["buys"] if side == BUY else sw["sells"]).append([date, left, px])
         if gain >= 1.0:
             sw["gain"] += gain
-            prof.account.cash -= gain
+            prof.account.post_cash(-gain, "短线交易收益收回", m.sym)
             rec = {"date": date, "day": self.eng.day_index, "time": R.clock_str(m.t), "symbol": m.sym,
                    "name": m.spec.name, "kind": "短线交易收益归公司所有", "gain": round(gain, 2),
                    "account": prof.role_id, "ratio": round(max(r0, r1) * 100, 3),
@@ -667,7 +667,7 @@ class Regulator:
                 gain = (px - fl["px"]) * min(qty, fl["qty"]) * m.fx_rate * (1 if fl["side"] == BUY else -1)
                 fl["closed"] = True
                 if gain > 0:
-                    prof.account.cash -= gain
+                    prof.account.post_cash(-gain, "违规所得收回", m.sym)
                 self._case(m, prof.owner, "利用未公开信息交易（老鼠仓）",
                            f"个人账户先于本人管理的{fl['product']}同向交易，产品大额{('买入' if fl['side'] == BUY else '卖出')}"
                            f"{fl['amount'] / 1e4:.0f}万元后个人账户反向了结，获利{max(0.0, gain):,.0f}元",

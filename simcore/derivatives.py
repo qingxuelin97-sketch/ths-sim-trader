@@ -110,6 +110,7 @@ class OptionPos:
     entry_px: float
     expiry_day: int
     mult: float = 100.0
+    margin_locked: float = 0.0
 
 
 @dataclass
@@ -186,7 +187,7 @@ class DerivativesDesk:
         lend_y = lend_val * (0.028 / 250.0)
         tot_yield = repo_y + bond_y + lend_y
         if tot_yield > 0:
-            u.cash += tot_yield
+            u.post_cash(tot_yield, "固收收益")
             self.yield_earned += tot_yield
 
         # 2) Convertible bond mark-to-market (convex: floor at 0.94, upside 0.65 * market move)
@@ -206,7 +207,7 @@ class DerivativesDesk:
                 short_int += val * (rate / 250.0)
         tot_int = margin_int + short_int
         if tot_int > 0:
-            u.cash -= tot_int
+            u.post_cash(-tot_int, "两融利息")
             self.interest_paid += tot_int
 
         # 4) Expire matured options
@@ -216,7 +217,8 @@ class DerivativesDesk:
                 intrinsic = max(0.0, spot - op.strike) if op.kind == "CALL" else max(0.0, op.strike - spot)
                 fx = R.USD_CNY_FX if R.is_us_symbol(op.underlying) else 1.0
                 payoff = intrinsic * op.qty * op.mult * fx
-                u.cash += payoff
+                u.release_buy(op.margin_locked)
+                u.post_cash(payoff, "期权到期结算", op.underlying)
                 self._log("期权到期结算", f"{op.underlying} {op.kind} K={op.strike:.2f} 结算 {payoff:+.2f}元")
                 del self.options[oid]
 
@@ -255,7 +257,7 @@ class DerivativesDesk:
             rel_margin = pos.margin_locked * (closing / abs(pos.qty))
             pos.margin_locked -= rel_margin
             u.release_buy(rel_margin)
-            u.cash += pnl
+            u.post_cash(pnl, "期货平仓", code, realized=pnl)
             u.realized_pnl += pnl
             pos.qty += (closing if pos.qty < 0 else -closing)
             if pos.qty == 0:
@@ -273,7 +275,7 @@ class DerivativesDesk:
             pos.qty += sd * opening
             pos.margin_locked += need
         fee = abs(delta) * contract_notional * 0.000023
-        u.cash -= fee
+        u.post_cash(-fee, "期货手续费", code, fee=fee)
         u.fees_paid += fee
         self._log("股指期货", f"{'做多' if sd > 0 else '做空'} {code} {qty}手 @ {px:.2f}")
         return {"ok": True, "code": code, "price": px, "qty": pos.qty, "margin_locked": round(pos.margin_locked, 2)}
@@ -326,15 +328,17 @@ class DerivativesDesk:
         if qty > 0:
             if u.free_cash < premium:
                 return {"ok": False, "err": f"权利金不足（需 {premium:,.0f} 元）"}
-            u.cash -= premium
+            u.post_cash(-premium, "买入期权", underlying)
         else:
             # Selling covered call / short put requires 20% collateral reserve
             margin = spot * abs(qty) * mult * fx * 0.20
             if not u.reserve_buy(margin):
                 return {"ok": False, "err": f"卖方期权保证金不足（需 {margin:,.0f} 元）"}
-            u.cash += premium
+            u.post_cash(premium, "卖出期权", underlying)
         self._opt_seq += 1
         op = OptionPos(self._opt_seq, underlying, kind, strike, qty, px, self.eng.day_index + days, mult)
+        if qty < 0:
+            op.margin_locked = margin
         self.options[op.oid] = op
         act = "买入" if qty > 0 else "卖出开仓"
         self._log("期权交易", f"{act} {underlying} {kind} 行权价{strike:.2f} {abs(qty)}张 权利金{premium:,.0f}元")
@@ -359,7 +363,7 @@ class DerivativesDesk:
         if amount > max_loan + 1.0:
             return {"ok": False, "err": f"超出可用融资授信额度（最多还可融 {max_loan:,.0f} 元）"}
         self.margin_loan += amount
-        self.eng.user.cash += amount
+        self.eng.user.post_cash(amount, "融资借入")
         self._log("融资融入", f"融资借入 {amount:,.0f} 元（年化 6.8%，130% 维保强平线）")
         return {"ok": True, "margin_loan": round(self.margin_loan, 2)}
 
@@ -371,7 +375,7 @@ class DerivativesDesk:
             return {"ok": False, "err": "当前无融资负债"}
         if self.eng.user.free_cash < pay:
             return {"ok": False, "err": "可用现金不足以归还融资"}
-        self.eng.user.cash -= pay
+        self.eng.user.post_cash(-pay, "归还融资")
         self.margin_loan -= pay
         self._log("融资归还", f"归还融资 {pay:,.0f} 元，剩余负债 {self.margin_loan:,.0f} 元")
         return {"ok": True, "margin_loan": round(self.margin_loan, 2)}
@@ -415,6 +419,8 @@ class DerivativesDesk:
         m = self.eng.markets[sym]
         if m.suspended:
             return {"ok": False, "err": "停牌期间无法买券还券"}
+        if qty <= 0:
+            return {"ok": False, "err": "还券数量必须大于零"}
         q = min(qty, sp.qty)
         px_native = (m.book.best_ask() or m.last_or_prev()) / 100.0
         cost_cny = px_native * q * m.fx_rate
@@ -423,7 +429,7 @@ class DerivativesDesk:
         pnl = entry_cny - cost_cny
         u = self.eng.user
         u.release_buy(rel_margin)
-        u.cash += pnl
+        u.post_cash(pnl, "买券还券", sym, realized=pnl)
         u.realized_pnl += pnl
         sp.qty -= q
         sp.proceeds_cny -= entry_cny
@@ -463,7 +469,7 @@ class DerivativesDesk:
         if delta > 0:
             if u.free_cash < delta:
                 return {"ok": False, "err": f"可用资金不足（可用 {u.free_cash:,.0f} 元）"}
-            u.cash -= delta
+            u.post_cash(-delta, cn + "转入")
             setattr(self, attr, cur + delta)
             self._log(cn, f"申购/划入 {delta:,.0f} 元")
         elif delta < 0:
@@ -471,7 +477,7 @@ class DerivativesDesk:
             if out <= 0:
                 return {"ok": False, "err": f"当前{cn}余额为0"}
             setattr(self, attr, cur - out)
-            u.cash += out
+            u.post_cash(out, cn + "转出")
             self._log(cn, f"赎回/转出 {out:,.0f} 元")
         return {"ok": True, "sleeve": sleeve, "balance": round(getattr(self, attr), 2)}
 
@@ -665,6 +671,10 @@ class DerivativesDesk:
         return {"ok": True, "orders": filled_n, "blocked_amt": round(blocked_amt, 0), "msg": f"篮子配仓已提交 {filled_n} 笔{fut_msg}"}
 
     # ------------------------------------------------------------ Portfolio Totals & Snapshot
+    def locked_margin(self) -> float:
+        return sum(pos.margin_locked for desk in (self.futures, self.options, self.shorts)
+                   for pos in desk.values())
+
     def total_net_equity(self) -> float:
         u = self.eng.user
         mv = sum(

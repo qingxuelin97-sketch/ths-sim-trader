@@ -388,7 +388,7 @@ class MarketMakerDesk:
         if symbol in self.symbols and self.eng.role_mgr.role_id == "market_maker":
             reb = amt_cny * 0.00015          # ASSUMPTION：做市成交的经手费优惠/返还（以交易所做市商收费安排为准）
             self.rebate_earned += reb
-            self.eng.user.cash += reb
+            self.eng.user.post_cash(reb, "做市返还")
 
     def end_of_day(self) -> None:
         day = {"date": self.eng.date, "items": [self.metrics(s) for s in self.symbols if s in self.eng.markets]}
@@ -483,9 +483,11 @@ class RoleManager:
                 q = max(1, int(alloc / max(0.01, px_cny))) if m.is_us else max(200, int(alloc / max(0.01, px_cny) // 100) * 100)
                 cost = q * px_cny
                 if u.free_cash > cost:
-                    u.cash -= cost
+                    u.post_cash(-cost, "做市底仓", s, q)
                     h = u.h(s)
                     h.old = q
+                    h.bought_today = q
+                    h.net_cash_today = -cost
                     h.cost = cost
         if quick_deploy and self.role_id in ("public_fund", "etf_manager"):
             if self.role_id == "etf_manager":
@@ -532,9 +534,11 @@ class RoleManager:
                 continue
             cost = q * px_cny
             if u.cash >= cost:
-                u.cash -= cost
+                u.post_cash(-cost, "快速建仓", s, q)
                 h = u.h(s)
                 h.old = q
+                h.bought_today = q
+                h.net_cash_today = -cost
                 h.cost = cost
 
     # ------------------------------------------------------------------ Compliance Engine

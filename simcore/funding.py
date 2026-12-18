@@ -172,7 +172,7 @@ class FundingPressureSystem:
         total_debt = self.peizi_principal + sum(b.principal for b in self.bridges)
         if total_debt + amount > max(1e6, own_eq * 3.0):
             return {"ok": False, "err": "配资+过桥总杠杆不得超过自有劣后资金的 3 倍"}
-        self.eng.user.cash += amount
+        self.eng.user.post_cash(amount, "借入过桥资金" if kind == "bridge" else "配资借入")
         if kind == "bridge":
             self._bridge_seq += 1
             self.bridges.append(BridgeLoan(self._bridge_seq, amount, 0.165 / 250.0, self.eng.day_index + max(5, days)))
@@ -193,7 +193,7 @@ class FundingPressureSystem:
             pay = min(amount, b.principal + b.accrued_interest)
             if u.free_cash < pay:
                 return {"ok": False, "err": f"可用现金不足（需 {pay:,.0f} 元）"}
-            u.cash -= pay
+            u.post_cash(-pay, "归还过桥资金")
             int_part = min(pay, b.accrued_interest)
             b.accrued_interest -= int_part
             b.principal = max(0.0, b.principal - (pay - int_part))
@@ -206,7 +206,7 @@ class FundingPressureSystem:
             return {"ok": False, "err": "当前无配资负债"}
         if u.free_cash < pay:
             return {"ok": False, "err": f"可用现金不足（可用 {u.free_cash:,.0f} 元）"}
-        u.cash -= pay
+        u.post_cash(-pay, "归还配资")
         self.peizi_principal -= pay
         self._add_event("ok", "归还配资", f"归还优先级配资 {pay:,.0f} 元，剩余 {self.peizi_principal:,.0f} 元")
         return {"ok": True}
@@ -271,7 +271,7 @@ class FundingPressureSystem:
                             lp.aum = max(0.0, lp.aum - outflow)
                             lp.net_flow_today = -outflow
                             net_lp_flow -= outflow
-                            self.eng.user.cash -= outflow
+                            self.eng.user.post_cash(-outflow, "产品赎回", flow=True)
                             self.total_shares = max(1.0, self.total_shares - outflow / max(0.1, nav))
                             self._add_event("warn", f"{lp.name} 申请赎回", f"净值回撤 {dd:.1%} / 满意度 {lp.mood:.0f}，赎回 {outflow:,.0f} 元")
                     elif alpha10 > 0.025 and lp.mood > 75.0:
@@ -281,7 +281,7 @@ class FundingPressureSystem:
                             lp.aum += inflow
                             lp.net_flow_today = inflow
                             net_lp_flow += inflow
-                            self.eng.user.cash += inflow
+                            self.eng.user.post_cash(inflow, "产品申购", flow=True)
                             self.total_shares += inflow / max(0.1, nav)
                             self._add_event("ok", f"{lp.name} 净申购", f"近期业绩领先（同类前 {self.peer_rank_pct:.0f}%），新增申购 {inflow:,.0f} 元")
 
@@ -299,7 +299,8 @@ class FundingPressureSystem:
         if self.mode == "leverage":
             peizi_int = self.peizi_principal * (self.peizi_annual_rate / 250.0)
             daily_cost += peizi_int
-            self.eng.user.cash -= peizi_int
+            if peizi_int:
+                self.eng.user.post_cash(-peizi_int, "配资利息")
             for b in list(self.bridges):
                 bi = b.principal * b.daily_rate
                 b.accrued_interest += bi
@@ -307,7 +308,7 @@ class FundingPressureSystem:
                 if self.eng.day_index >= b.due_day:
                     due_tot = b.principal + b.accrued_interest
                     if self.eng.user.free_cash >= due_tot:
-                        self.eng.user.cash -= due_tot
+                        self.eng.user.post_cash(-due_tot, "过桥到期扣款")
                         self.bridges.remove(b)
                         self._add_event("ok", "过桥资金按期划扣", f"过桥资金 #{b.lid} 到期自动归还 {due_tot:,.0f} 元")
                     else:

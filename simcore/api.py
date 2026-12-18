@@ -64,6 +64,16 @@ def call(eng: "SimEngine", method: str, a: dict[str, Any]) -> Any:
     if method == "rulecard":
         from . import rulecards as RC
         return RC.build(eng, a.get("role") or None, _sym(eng, a.get("symbol")))
+    if method == "statement":
+        return eng.prof.statement.report(eng.prof, a.get("section", "all"))
+    if method == "price_volume":
+        sym = _sym(eng, a.get("symbol"))
+        if not sym:
+            raise ValueError("请填写证券代码")
+        market = eng.markets[sym]
+        unit = 1 if market.is_us else 100
+        return [{"p": price / 100, "v": sum(row) / unit, "b": row[1] / unit, "s": row[-1] / unit}
+                for price, row in sorted(market.price_volume.items(), reverse=True)]
     if method == "profiles":
         return profiles(eng)
     if method == "role_switch":
@@ -112,7 +122,10 @@ def call(eng: "SimEngine", method: str, a: dict[str, Any]) -> Any:
         return RD.hunter(eng, int(a.get("limit") or 50))
     if method == "algo":
         from .algos import KINDS
-        book = (eng.profiles.get(a.get("role")) if a.get("role") else eng.prof).algos
+        prof = eng.profiles.get(a["role"]) if a.get("role") else eng.prof
+        if prof is None:
+            raise ValueError("该身份尚未开户")
+        book = prof.algos
         act = str(a.get("action", "list"))
         if act == "create":
             return book.create(str(a.get("kind", "")), a)

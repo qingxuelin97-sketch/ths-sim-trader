@@ -3,8 +3,9 @@ import { api, fmt, sgn } from '../api'
 import { Group, Tabs } from '../shell/Dialogs'
 import { isOpenOrder, useSim } from '../store'
 import { KV } from './ProDeskView'
+import { StatementView } from './StatementView'
 
-type PTab = 'holdings' | 'orders' | 'fills' | 'nonspot'
+type PTab = 'holdings' | 'orders' | 'fills' | 'nonspot' | 'ledger' | 'performance'
 
 /** 账户总览（组合）：资产结构、股票持仓可卖状态、委托、成交、衍生品与固收 */
 export function PortfolioView({ tab, onTab }: { tab?: string; onTab: (t: string) => void }) {
@@ -12,15 +13,14 @@ export function PortfolioView({ tab, onTab }: { tab?: string; onTab: (t: string)
     account, workbench, rowMap, orders, fills, openTrade, openStock, openWin, toast, alert, confirm, refreshTrading,
   } = useSim()
   const [filter, setFilter] = useState<'all' | 'sellable' | 'locked'>('all')
-  const t = (['holdings', 'orders', 'fills', 'nonspot'].includes(tab ?? '') ? tab : 'holdings') as PTab
+  const t = (['holdings', 'orders', 'fills', 'nonspot', 'ledger', 'performance'].includes(tab ?? '') ? tab : 'holdings') as PTab
   const positions = useMemo(() => (account?.positions ?? []).filter((p) => p.total > 0), [account])
   const shown = positions.filter((p) => (filter === 'sellable' ? p.sellable > 0 : filter === 'locked' ? p.locked > 0 || p.sellable === 0 : true))
   const open = orders.filter(isOpenOrder)
   const d = workbench?.derivatives
-  const net = d?.net_equity ?? account?.equity ?? 0
-  const init = account?.initial ?? net
-  const pnl = net - init
-  const today = positions.reduce((s, p) => s + p.today_pnl, 0)
+  const net = account?.equity ?? d?.net_equity ?? 0
+  const pnl = account?.total_pnl ?? 0
+  const today = account?.today_pnl ?? 0
   const mv = account?.market_value ?? 0
   const cash = Math.max(0, account?.available ?? 0)
   const fi = (d?.repo_balance ?? 0) + (d?.bond_balance ?? 0) + (d?.cb_balance ?? 0)
@@ -32,13 +32,13 @@ export function PortfolioView({ tab, onTab }: { tab?: string; onTab: (t: string)
   }
 
   return (
-    <div className="w-stack">
+    <div className="w-stack portfolio">
       <KV cols={7} items={[
-        ['总资产（人民币）', fmt.cash(net)],
-        ['总盈亏', `${fmt.money(pnl)}（${fmt.pct(init ? (pnl / init) * 100 : 0)}）`, sgn(pnl)],
+        ['净资产（元）', fmt.cash(net)],
+        ['总盈亏（元）', fmt.cash(pnl), sgn(pnl)],
         ['可用资金', fmt.cash(account?.available)],
         ['股票市值', fmt.cash(mv)],
-        ['持仓当日盈亏', fmt.money(today), sgn(today)],
+        ['当日盈亏', fmt.cash(today), sgn(today)],
         ['固收仓位', fmt.cash(fi)],
         ['冻结资金', fmt.cash(account?.frozen)],
       ]} />
@@ -54,7 +54,10 @@ export function PortfolioView({ tab, onTab }: { tab?: string; onTab: (t: string)
       </div>
       <Tabs<PTab> value={t} onChange={onTab} tabs={[
         ['holdings', `股票持仓（${positions.length}）`], ['orders', `委托（可撤 ${open.length}）`], ['fills', `成交（${fills.length}）`], ['nonspot', '衍生品与固收'],
+        ['ledger', '资金流水'], ['performance', '盈亏分析'],
       ]} />
+      {(t === 'ledger' || t === 'performance') && account &&
+        <StatementView key={account.role + t} section={t} account={account} />}
 
       {t === 'holdings' && (
         <Group title="股票持仓（A股/北证 T+1：今日买入次日可卖；美股 T+0）" extra={

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { fmt, weekShort, type Board } from '../api'
+import { api, fmt, weekShort, type Board } from '../api'
 import { BOARD_CN, useSim, type ChartMode, type InfoTab, type WinId } from '../store'
 
 type Item =
@@ -47,6 +47,12 @@ export function MenuBar() {
       SEP,
       { label: '收盘后自动进入下一交易日', checked: !!status?.auto_next_day, run: () => ctl('auto_next_day', !status?.auto_next_day) },
       SEP,
+      { label: '保存模拟进度', run: async () => {
+        try {
+          const saved = await api.control('save')
+          s.toast('info', `进度已保存至 ${saved.date} ${saved.time}`)
+        } catch (e: any) { s.alert(`保存失败：${e.message}`, { icon: 'error' }) }
+      } },
       { label: '重置模拟账户…', run: reset },
     ]],
     ['功能', [
@@ -92,6 +98,8 @@ export function MenuBar() {
       { label: '卖出', key: 'F2', run: () => openTrade('sell') },
       { label: '撤单', key: 'F3', run: () => openTrade('cancel') },
       { label: '查询', key: 'F4', run: () => openTrade('funds') },
+      { label: '资金流水', run: win('portfolio', 'ledger') },
+      { label: '盈亏分析', run: win('portfolio', 'performance') },
       { label: '条件单与算法单…', run: win('algo') },
       { label: '实盘交易（真实五档）', run: win('live') },
       SEP,
@@ -140,8 +148,8 @@ export function MenuBar() {
 
   const role = workbench?.role
   const breaches = workbench?.compliance.breach_count ?? 0
-  const equity = workbench?.derivatives.net_equity ?? account?.equity ?? null
-  const pnl = account ? (equity ?? account.equity) - account.initial : 0
+  const equity = account?.equity ?? workbench?.derivatives.net_equity ?? null
+  const pnl = account?.total_pnl ?? 0
 
   return (
     <div className="menubar" ref={barRef}>
@@ -184,7 +192,7 @@ export function MenuBar() {
         {breaches > 0 && <span className="mb-badge num" title="合规预警">{breaches}</span>}
       </button>
       <button className="mb-asset" onClick={() => openWin('portfolio')} title="账户总览">
-        <span className="mb-k">总资产</span>
+        <span className="mb-k">净资产</span>
         <b className="num">{equity === null ? '--' : fmt.cash(equity)}</b>
         <span className={`num ${pnl > 0 ? 'up' : pnl < 0 ? 'down' : ''}`}>{account ? `${pnl >= 0 ? '+' : ''}${fmt.cash(pnl)}` : ''}</span>
       </button>

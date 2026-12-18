@@ -86,6 +86,7 @@ export interface Position {
   cost: number; price: number; value: number; pnl: number; pnl_pct: number; today_pnl: number
 }
 export interface Account {
+  role: string; sequence: number; today_pnl: number
   cash: number; available: number; frozen: number; market_value: number; equity: number; initial: number
   total_pnl: number; fees: number; positions: Position[]; reg_level: number
 }
