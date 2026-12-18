@@ -241,17 +241,18 @@ def create_app(engine: Optional[SimEngine] = None, run_loop: bool = True) -> Fas
         a = req.action
         if a == "pause":
             e.paused = True
+            e.cancel_fast_forward()
         elif a == "resume":
             e.paused = False
         elif a == "speed":
             e.speed = max(0.25, min(60.0, float(req.value or 1.0)))
         elif a == "next_day":
-            e.next_day()
-            e.jump_to_open(4.0)
+            # 收盘前点「下一交易日」：先快进到收盘（不阻塞界面），收盘后自动开下一个交易日
+            e.start_fast_forward(R.DAY_END, then="next_day")
         elif a == "jump_open":
             e.jump_to_open(4.0)
         elif a == "run_to_close":
-            e.run_until(R.DAY_END)
+            e.start_fast_forward(R.DAY_END)
         elif a == "auto_next_day":
             e.auto_next_day = bool(req.value)
         elif a == "reset_account":

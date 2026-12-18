@@ -99,7 +99,7 @@ def stock_items(eng: "SimEngine", prof: "Profile", sym: str) -> list[dict[str, A
     out.append(_item("stake", "持股 5% 举牌线（一致行动合并）",
                      "本人及一致行动账户合计持股达到 5%：3 日内报告、通知公司并公告，期间不得买卖；之后每触及 5% 刻度同样停止买卖至公告后 3 日；"
                      "5% 以上每触及 1% 刻度次日公告；超比例买入部分 36 个月不得行使表决权",
-                     "证券法第六十三条；证券期货法律适用意见第19号（刻度标准）", LAW,
+                     "证券法第六十三条；上市公司收购管理办法第十三条（5% 后每触及 1% 次日通知并公告）；证券期货法律适用意见第19号（刻度标准）", LAW,
                      value=f"合计持股 {si['held']:,} 股（{si['ratio_pct']:.2f}%）",
                      limit=f"下一刻度 {si['next_5_pct']:.0f}%（还差 {si['shares_to_next_5']:,} 股）",
                      usage=(r / nxt) if nxt > 0 else None,
@@ -119,10 +119,12 @@ def stock_items(eng: "SimEngine", prof: "Profile", sym: str) -> list[dict[str, A
         out.append(_item("abn3", "异常波动（3 日偏离值）", f"连续 3 个交易日收盘价涨跌幅偏离值累计达到 ±{rad['thr3']:.0f}%：公司公告，交易所公布 3 日龙虎榜",
                          "沪深交易所交易规则·异常波动", EXCH, value=f"{rad['c3']:+.2f}%", limit=f"±{rad['thr3']:.0f}%",
                          usage=u3))
-        out.append(_item("abn10", "严重异常波动（10 日偏离值）", "10 个交易日偏离值累计 +100%/−50%、30 个交易日 +200%/−70%"
-                         + ("、主板 10 日内 3 次同向异常波动" if b in ("MAIN", "ST") else "") + "：公司披露核查公告，无法披露的停牌核查",
-                         "沪深交易所交易规则·严重异常波动", EXCH, value=f"{rad['c10']:+.2f}%（10日内异常波动 {rad.get('abnormal_10d', 0)} 次）",
-                         limit="+100%", usage=max(0.0, rad["c10"]) / 100.0))
+        s10u, s10d, s30u, s30d = ev.severe_thresholds(b)
+        out.append(_item("abn10", "严重异常波动（10 日偏离值）", f"10 个交易日偏离值累计 +{s10u:.0%}/{s10d:.0%}、30 个交易日 +{s30u:.0%}/{s30d:.0%}"
+                         + ("、10 日内 3 次同向异常波动" if b in ev.SEVERE_3X_BOARDS else "") + "：公司披露核查公告，无法披露的停牌核查",
+                         "北交所口径取自真实龙虎榜上榜原因" if b == "BSE" else "沪深交易所交易规则·严重异常波动", EXCH,
+                         value=f"{rad['c10']:+.2f}%（10日内异常波动 {rad.get('abnormal_10d', 0)} 次）",
+                         limit=f"+{s10u:.0%}", usage=max(0.0, rad["c10"]) / (s10u * 100.0)))
     if tier.get("level", 0) > 0:
         out.append(_item("stock_measure", "该股当前监管状态", "；".join(tier.get("measures") or [tier.get("cn", "")]),
                          "交易所自律监管", EXCH, value=tier.get("cn", ""), status="warn" if tier["level"] < 3 else "breach",
@@ -275,13 +277,20 @@ def role_items(eng: "SimEngine", prof: "Profile", sym: Optional[str]) -> list[di
             m = eng.markets[sym]
             if mm_eligible(m) and sym in mm.symbols:
                 met = mm.metrics(sym)
-                out.append(_item("mm_spread", "最大买卖价差", f"{met['class']}类股票双边报价价差不超过 {met['max_spread_pct']:.1f}%；"
-                                 "单边累计报价金额不低于 10 万元才算有效报价", "上交所业务指南第8号 表1", EXCH,
+                bse = m.spec.board == "BSE"
+                out.append(_item("mm_spread", "最大买卖价差",
+                                 ("北交所做市股票：连续竞价双边报价价差不超过 2% 或两个最小价位（取大），集合竞价 3%；"
+                                  "买卖双向各自累计申报不少于 1000 股") if bse else
+                                 (f"{met['class']}类股票双边报价价差不超过 {met['max_spread_pct']:.1f}%；"
+                                  "单边累计报价金额不低于 10 万元才算有效报价"),
+                                 "北京证券交易所股票做市交易业务细则（北证公告〔2023〕64号）第十九条" if bse else "上交所业务指南第8号 表1",
+                                 EXCH,
                                  value="-" if met["spread_rate"] is None else f"价差率 {met['spread_rate'] * 100:.0f}%（相对上限）",
                                  limit=f"{met['max_spread_pct']:.1f}%",
                                  usage=met["spread_rate"]))
                 out.append(_item("mm_cont", "连续竞价参与率", "有效双边报价时间占连续竞价时长（剔除涨跌停）不低于 60%",
-                                 "上交所业务指南第8号 表1", EXCH, value=f"{met['cont_participation'] * 100:.1f}%",
+                                 "上交所业务指南第8号 表1" if not bse else "科创板口径（北交所比例原文未读到）",
+                                 EXCH if not bse else ASSUME, value=f"{met['cont_participation'] * 100:.1f}%",
                                  limit=f"≥{MM_CONT_PARTICIPATION * 100:.0f}%",
                                  status="ok" if met["meets_daily"] else ("warn" if met["samples"] < 20 else "breach")))
                 out.append(_item("mm_auction", "集合竞价参与率", "开盘、收盘集合竞价参与率各不低于 80%（有申报即算参与）",

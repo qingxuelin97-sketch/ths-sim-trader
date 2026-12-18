@@ -25,6 +25,8 @@ def status(eng: SimEngine) -> dict[str, Any]:
         "session_regime": reg_key, "session_regime_cn": reg_p["cn"], "watch_rate": reg_p["watch"],
         "speed": eng.speed, "paused": eng.paused,
         "auto_next_day": eng.auto_next_day,
+        "fast_forward": None if getattr(eng, "ff_target", None) is None else {
+            "target": R.clock_str(eng.ff_target), "then": eng.ff_then, "paused_stocks": len(eng._ff_released)},
         "usd_cny": R.USD_CNY_FX,
         "indices": [{"symbol": i["symbol"], "name": i["name"], "last": round(i["last"], 2),
                      "prev_close": round(i["prev_close"], 2), "change": round(i["last"] - i["prev_close"], 2),

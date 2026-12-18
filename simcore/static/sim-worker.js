@@ -278,17 +278,17 @@ def handle_rpc(method, args_json):
             val = a.get("value")
             if act == "pause":
                 _eng.paused = True
+                _eng.cancel_fast_forward()
             elif act == "resume":
                 _eng.paused = False
             elif act == "speed":
                 _eng.speed = max(0.25, min(60.0, float(val or 1.0)))
             elif act == "next_day":
-                _eng.next_day()
-                _eng.jump_to_open(4.0)
+                _eng.start_fast_forward(R.DAY_END, then="next_day")
             elif act == "jump_open":
                 _eng.jump_to_open(4.0)
             elif act == "run_to_close":
-                _eng.run_until(R.DAY_END)
+                _eng.start_fast_forward(R.DAY_END)
             elif act == "auto_next_day":
                 _eng.auto_next_day = bool(val)
             elif act == "reset_account":

@@ -192,6 +192,11 @@ export function MenuBar() {
         <span>{status ? weekShort(status.date) : ''}</span>
         <b>{status?.time ?? '--:--:--'}</b>
         <span className={`mb-phase ph-${(status?.phase ?? '').toLowerCase()}`}>{status?.phase_cn ?? ''}</span>
+        {status?.fast_forward && (
+          <span className="mb-ff" title={`快进时其余 ${status.fast_forward.paused_stocks} 只完整模拟的股票暂由全市场层推进，收盘前恢复；点「暂停」可停止快进`}>
+            快进中 → {status.fast_forward.then === 'next_day' ? '下一交易日' : status.fast_forward.target}
+          </span>
+        )}
       </div>
       <div className="mb-speed">
         <button className={`sp-b ${status?.paused ? 'on' : ''}`} onClick={() => ctl(status?.paused ? 'resume' : 'pause')} title={status?.paused ? '继续' : '暂停'}>

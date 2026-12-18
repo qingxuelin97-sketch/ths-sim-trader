@@ -104,6 +104,11 @@ class SimEngine:
         self.paused = False
         self.auto_next_day = True
         self.closed_wait = 0.0
+        # 快进（跑到收盘 / 下一交易日）：按时间预算分块推进，不冻结界面
+        self.ff_target: Optional[float] = None
+        self.ff_then: Optional[str] = None            # "next_day" → open the next trading day after the close
+        self._ff_released: list[str] = []
+        self._ff_stage = ""                            # "" running | "next_day" | "open" (next morning's auction)
         self.day_index = 0
         last = max([s.history[-1]["date"] for s in self.specs if s.history] +
                    ([self.l0.trade_date] if self.l0 is not None and self.l0.trade_date else []),
@@ -503,10 +508,15 @@ class SimEngine:
 
     def jump_to_open(self, live_secs: float = 4.0) -> None:
         """Fast-forward cleanly through 09:15-09:25 call auction and 09:25-09:30 pre-open into live continuous trading."""
-        if self.t >= R.T_0930 + live_secs:
-            return
+        while not self._open_chunk(live_secs):
+            pass
+
+    def _open_chunk(self, live_secs: float = 4.0) -> bool:
+        """One coarse piece of jump_to_open; True once continuous trading is live."""
+        if self.t >= R.T_0930 + live_secs - 1e-9:
+            return True
         # 1) Build realistic opening call auction in coarse 60s steps, then uncross cleanly at 09:25:00
-        while self.t < R.T_0925 - 1e-9:
+        if self.t < R.T_0925 - 1e-9:
             h = min(60.0, R.T_0925 - self.t)
             t_new = self.t + h
             if self.l0 is not None:
@@ -515,14 +525,19 @@ class SimEngine:
             for m in self.markets.values():
                 m.step(h, 0.0)
             self.t = t_new
+            return False
         # 2) Jump across dead PRE_OPEN (09:25-09:30) in one clean step to enter CONTINUOUS at 09:30:00
         if self.t < R.T_0930 - 1e-9:
             h = R.T_0930 - self.t
             if self.l0 is not None:
                 self.l0.step(self.t, R.T_0930, 0.0, np.zeros(len(self.l0.industries)))
                 self._l0_t = R.T_0930
+            # stay in PRE_OPEN until 09:29:59.5, then enter continuous trading with a normal 0.5 s slice:
+            # one step landing on 09:30:00 would give every agent 5 minutes of continuous-trading flow at once
             for m in self.markets.values():
-                m.step(h, 0.0)
+                if h > 0.5:
+                    m.step(h - 0.5, 0.0)
+                m.step(min(h, 0.5), 0.0)
             self.t = R.T_0930
             if self.l0 is not None:
                 for sym, m in self.markets.items():
@@ -531,11 +546,93 @@ class SimEngine:
             self._update_indices()
             if R.phase(self.t) == "CONTINUOUS":
                 self._release_preopen()
+            return False
         # 3) Run live_secs of real continuous trading so 10-level quotes, ticks, volume, and flow are immediately alive
         if live_secs > 0:
             self.run_until(R.T_0930 + live_secs)
+        return True
+
+    # ------------------------------------------------------------------ fast-forward
+    FF_BUDGET_SEC = 0.25          # wall-clock compute per tick while fast-forwarding
+
+    def _ff_keep(self, sym: str) -> bool:
+        """Stocks that stay in full simulation while fast-forwarding: anything you hold or have orders in,
+        an active AI main force, US stocks (not in the whole-market layer) and the stock on screen."""
+        if self.l0 is None or sym not in self.l0.index:
+            return True
+        for prof in self.profiles.values():
+            h = prof.account.holdings.get(sym)
+            if h is not None and (h.total > 0 or h.frozen > 0):
+                return True
+            if any(o["symbol"] == sym and o["status"] in ("已报", "部成", "暂存") for o in prof.orders.values()):
+                return True
+        if self.mainforce.active_in(sym):
+            return True
+        return time.monotonic() - self._focus.get(sym, 0.0) < 5.0
+
+    def start_fast_forward(self, target: float = R.DAY_END, then: Optional[str] = None) -> dict:
+        """Run to `target` as fast as possible without blocking: the other fully simulated stocks pause
+        their order books (the whole-market layer moves them) and resume, same state, just before the close."""
+        if self.t >= R.DAY_END:
+            if then == "next_day":                    # already closed: roll the day, auction in slices
+                self.ff_target, self.ff_then, self._ff_stage = R.T_0930 + 4.0, None, "next_day"
+            return {"ok": True, "done": then != "next_day"}
+        self._ff_stage = ""
+        self.ff_target = min(float(target), R.DAY_END)
+        self.ff_then = then
+        if self.l0 is not None:
+            for sym in list(self.markets):
+                if not self._ff_keep(sym):
+                    self._release(sym, force=True)
+                    self._ff_released.append(sym)
+        return {"ok": True, "done": False, "released": len(self._ff_released)}
+
+    def cancel_fast_forward(self) -> None:
+        if self.ff_target is None:
+            return
+        if self._ff_stage == "open":
+            self.jump_to_open(4.0)                    # do not leave the market half-way through the auction
+        self.ff_target, self.ff_then, self._ff_stage = None, None, ""
+        self._ff_restore()
+
+    def _ff_restore(self) -> None:
+        for sym in self._ff_released:
+            if sym not in self.markets:
+                self.ensure_l1(sym)
+        self._ff_released = []
+
+    def _ff_tick(self) -> None:
+        tgt = self.ff_target
+        assert tgt is not None
+        t_wall = time.perf_counter()
+        if self._ff_stage == "open":                               # next morning's call auction, in slices
+            while time.perf_counter() - t_wall < self.FF_BUDGET_SEC:
+                if self._open_chunk(4.0):
+                    self.ff_target, self._ff_stage = None, ""
+                    break
+            return
+        if self._ff_stage == "next_day":
+            self.closed_wait = 0.0
+            self.next_day()                                        # day roll only; the auction follows
+            self._ff_stage = "open"
+            return
+        stop = tgt if tgt < R.DAY_END else R.DAY_END - 1.0        # resume paused stocks just before the close
+        while self.t < stop - 1e-9 and time.perf_counter() - t_wall < self.FF_BUDGET_SEC:
+            self.step(min(30.0, stop - self.t))
+        if self.t >= stop - 1e-9:
+            self._ff_restore()
+            if tgt >= R.DAY_END and self.t < R.DAY_END:
+                self.step(R.DAY_END - self.t)                      # the last second, with every stock back
+            then, self.ff_then = self.ff_then, None
+            if then == "next_day" and self.t >= R.DAY_END:
+                self._ff_stage = "next_day"
+            else:
+                self.ff_target = None
 
     def tick_realtime(self, real_dt: float) -> None:
+        if self.ff_target is not None:
+            self._ff_tick()
+            return
         if self.paused:
             return
         if self.t >= R.DAY_END:
@@ -617,7 +714,11 @@ class SimEngine:
         st = self.l0.l1_init_state(sym)
         m = self._dormant.pop(sym, None)
         if m is not None and m.day_index == self.day_index:
-            m.adopt_l0(st, self.t)
+            m.adopt_l0(st, self.t)              # same day: same agents, accounts and holders resume
+            if m.phase == "CONTINUOUS":
+                for a in m.agents:              # its book was cleared when paused: quote again at once
+                    if not isinstance(a, UserAgent):
+                        a.step(m, 0.5)
         else:
             spec = make_spec(sym, self.l0)
             if spec is None:
@@ -677,7 +778,10 @@ class SimEngine:
 
     def release_l1(self, sym: str) -> None:
         """Back to the whole-market layer; it continues from the last full-simulation state."""
-        if self.l0 is None or sym not in self.l0.index or sym in self._seed_syms:
+        self._release(sym, force=False)
+
+    def _release(self, sym: str, force: bool) -> None:
+        if self.l0 is None or sym not in self.l0.index or (sym in self._seed_syms and not force):
             return
         m = self.markets.pop(sym, None)
         if m is None:
@@ -696,8 +800,12 @@ class SimEngine:
         m.preopen_queue = []
         self.l0.l1[self.l0.index[sym]] = False
         self._dormant[sym] = m
-        while len(self._dormant) > 30:
-            self._dormant.pop(next(iter(self._dormant)))
+        keep = set(self._ff_released)
+        while len(self._dormant) > 30 + len(keep):
+            k = next((x for x in self._dormant if x not in keep), None)
+            if k is None:
+                break
+            self._dormant.pop(k)
 
     def watch(self, sym: str, action: str) -> list[str]:
         if action == "add" and sym not in self.watchlist and self.in_market(sym):

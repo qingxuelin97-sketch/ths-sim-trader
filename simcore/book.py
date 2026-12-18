@@ -45,6 +45,7 @@ class LimitOrderBook:
         self.totals: dict[int, dict[int, int]] = {BUY: {}, SELL: {}}
         self.px: dict[int, list[int]] = {BUY: [], SELL: []}   # ascending
         self.orders: dict[int, Order] = {}
+        self.version = 0          # bumped on every change; lets callers cache book-derived signals
 
     # -- inspection -------------------------------------------------------
     def best(self, side: int) -> Optional[int]:
@@ -118,6 +119,7 @@ class LimitOrderBook:
             p.pop(i)
 
     def rest(self, o: Order) -> None:
+        self.version += 1
         lv = self._insert_level(o.side, o.price)
         lv.append(o)
         self.totals[o.side][o.price] += o.rem
@@ -127,6 +129,7 @@ class LimitOrderBook:
         o = self.orders.pop(oid, None)
         if o is None:
             return None
+        self.version += 1
         lv = self.levels[o.side].get(o.price)
         if lv is not None:
             try:
@@ -145,10 +148,12 @@ class LimitOrderBook:
         if new_rem <= 0:
             self.cancel(oid)
             return
+        self.version += 1
         self.totals[o.side][o.price] -= (o.rem - new_rem)
         o.rem = new_rem
 
     def expire_all(self) -> list[Order]:
+        self.version += 1
         out = list(self.orders.values())
         self.levels = {BUY: {}, SELL: {}}
         self.totals = {BUY: {}, SELL: {}}
@@ -180,6 +185,7 @@ class LimitOrderBook:
         order of the same owner (reported via stp_cancels).
         """
         fills: list[Fill] = []
+        self.version += 1
         opp = -o.side
         levels_used = 0
         while o.rem > 0:
@@ -266,6 +272,7 @@ class LimitOrderBook:
 
     def auction_uncross(self, price: int, ts: float, stp_cancels: Optional[list] = None) -> list[Fill]:
         fills: list[Fill] = []
+        self.version += 1
         while True:
             b = self.best(BUY)
             a = self.best(SELL)

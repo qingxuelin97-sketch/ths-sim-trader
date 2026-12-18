@@ -734,7 +734,7 @@ class Regulator:
             "thr3": round(thr3 * 100, 1),
             "headroom_3d": round((thr3 - abs(est_c3)) * 100, 2),
             "c10": round(est_c10 * 100, 2),
-            "headroom_10d": round((ev.SEVERE_10D_UP - est_c10) * 100, 2),
+            "headroom_10d": round((ev.severe_thresholds(board)[0] - est_c10) * 100, 2),
             "abnormal_10d": len(abn10),
             "streak": self.limit_streak.get(m.sym, 0),
             "margin": self.margin_state.get(m.sym, {}),
@@ -772,9 +772,9 @@ class Regulator:
             abn.append([day, sign])
         self.abn_days[m.sym] = abn
         same_dir = sum(1 for x in abn if x[1] == sign)
-        severe = (c10 >= ev.SEVERE_10D_UP or c10 <= ev.SEVERE_10D_DN or
-                  c30 >= ev.SEVERE_30D_UP or c30 <= ev.SEVERE_30D_DN or
-                  (abnormal and board in ("MAIN", "ST") and same_dir >= ev.SEVERE_3X_IN_10D))
+        s10u, s10d, s30u, s30d = ev.severe_thresholds(board)
+        severe = (c10 >= s10u or c10 <= s10d or c30 >= s30u or c30 <= s30d or
+                  (abnormal and board in ev.SEVERE_3X_BOARDS and same_dir >= ev.SEVERE_3X_IN_10D))
         if severe:
             suspend = self.rng.random() < ev.SEVERE_SUSPEND_PROB
             susp_days = self.rng.choice((1, 1, 2, 3)) if suspend else 0

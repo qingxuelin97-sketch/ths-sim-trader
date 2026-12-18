@@ -210,11 +210,25 @@ MM_GRADE_TABLE = {   # [参与率档][价差率档] → 评级（0 优秀 1 良�
     0: "AABD", 1: "ABCD", 2: "BCCD", 3: "DDDD",
 }
 MM_SAMPLE_SEC = 3.0   # 指南按秒采样；模拟每 3 秒采样一次（ASSUMPTION：降低计算量）
+# 北交所《股票做市交易业务细则》（北证公告〔2023〕64号）— evidence [BSE-MM-2023]
+BSE_MM_SPREAD_CONT = 0.02       # 连续竞价：2% 或两个最小价格变动单位，取大
+BSE_MM_SPREAD_AUCTION = 0.03    # 集合竞价：3% 或两个最小价格变动单位，取大
+BSE_MM_MIN_QTY = 1000           # 买卖双向各自累计申报数量不低于 1000 股（第十九条）
+
+
+def mm_max_spread(m) -> float:
+    """Largest bid-ask spread (as a fraction) that still counts as a valid two-sided quote."""
+    if m.spec.board == "BSE":
+        px = max(0.01, m.last_or_prev() / 100.0)
+        return max(BSE_MM_SPREAD_CONT, 0.02 / px)            # 两个最小价位 = 0.02 元
+    return MM_CLASS_SPREAD[mm_class(m)]
 
 
 def mm_class(m) -> str:
-    """ASSUMPTION：交易所按近半年日均换手率、成交额、日内波动把科创板股票分高/中/低三类（每年 6 月、12 月公布）；
+    """北交所不分类（统一 2% 价差）。科创板 ASSUMPTION：交易所按近半年日均换手率、成交额、日内波动把科创板股票分高/中/低三类（每年 6 月、12 月公布）；
     此处用日均成交额近似：≥5 亿为高、≥1 亿为中，其余为低。"""
+    if m.spec.board == "BSE":
+        return "北交所"
     amt = m.spec.adv_shares * m.prev_close / 100.0 * m.fx_rate
     return "高" if amt >= 5e8 else ("中" if amt >= 1e8 else "低")
 
@@ -262,12 +276,13 @@ class MarketMakerDesk:
         owner = self.eng.user.aid
         levels = sorted(m.book.levels[side].keys(), reverse=(side == BUY))
         acc = 0.0
+        bse = m.spec.board == "BSE"
         for p in levels:
             q = m.book.owner_qty_at(side, p, owner)
             if q <= 0:
                 continue
-            acc += q * p / 100.0 * m.fx_rate
-            if acc >= MM_MIN_QUOTE_AMT:
+            acc += q if bse else q * p / 100.0 * m.fx_rate     # 北交所按股数 ≥1000 股，科创板按金额 ≥10 万元
+            if acc >= (BSE_MM_MIN_QTY if bse else MM_MIN_QUOTE_AMT):
                 return p
         return None
 
@@ -298,8 +313,8 @@ class MarketMakerDesk:
             ask = self._own_quote(m, SELL)
             if bid is None or ask is None or bid <= 0:
                 continue
-            spread = (ask - bid) / bid
-            max_sp = MM_CLASS_SPREAD[mm_class(m)]
+            spread = (ask - bid) / ask if m.spec.board == "BSE" else (ask - bid) / bid   # 北交所按卖价计
+            max_sp = mm_max_spread(m)
             st["spread_sum"] += min(spread / max_sp, 2.0)
             if spread <= max_sp + 1e-9:
                 st["valid"] += 1
@@ -309,14 +324,16 @@ class MarketMakerDesk:
         m = self.eng.markets.get(sym)
         st = self._st(sym)
         cls = mm_class(m) if m is not None else "中"
+        max_sp = mm_max_spread(m) if m is not None else MM_CLASS_SPREAD["中"]
         cont = st["valid"] / st["samples"] if st["samples"] else 0.0
         sp_rate = st["spread_sum"] / st["valid"] if st["valid"] else None
         part = 0.05 * (1.0 if st["open_auction"] else 0.0) + 0.05 * (1.0 if st["close_auction"] else 0.0) + 0.90 * cont
-        g_part = MM_PART_GRADE[cls]
+        g_part = MM_PART_GRADE.get(cls, MM_PART_GRADE["中"])     # 北交所评价细则未读到：按科创板中类近似
         pi = 0 if part >= g_part[0] else 1 if part >= g_part[1] else 2 if part >= g_part[2] else 3
         si = 3 if sp_rate is None else (0 if sp_rate <= 0.6 else 1 if sp_rate <= 0.8 else 2 if sp_rate <= 1.0 else 3)
-        return {"symbol": sym, "class": cls, "max_spread_pct": MM_CLASS_SPREAD[cls] * 100,
-                "min_quote_amt": MM_MIN_QUOTE_AMT, "cont_participation": round(cont, 4),
+        return {"symbol": sym, "class": cls, "max_spread_pct": round(max_sp * 100, 2),
+                "min_quote_amt": MM_MIN_QUOTE_AMT, "min_quote_qty": BSE_MM_MIN_QTY if cls == "北交所" else None,
+                "cont_participation": round(cont, 4),
                 "open_auction": st["open_auction"], "close_auction": st["close_auction"],
                 "weighted_participation": round(part, 4), "spread_rate": None if sp_rate is None else round(sp_rate, 3),
                 "samples": st["samples"], "exempt_samples": st["exempt"],
@@ -350,7 +367,7 @@ class MarketMakerDesk:
             tox = abs(m.spoof_pressure())
             if tox > 0.35:
                 self.toxicity_alerts += 1
-            max_sp = MM_CLASS_SPREAD[mm_class(m)] if mm_eligible(m) else 0.02
+            max_sp = mm_max_spread(m) if mm_eligible(m) else 0.02
             # half-spread within the obligation; widen (still inside the cap) when flow is toxic
             half = min(max_sp * 0.45, self.half_spread_bps / 10000.0 * (1.6 if tox > 0.35 else 1.0))
             delta_c = max(1, int(round(mid_c * half)))

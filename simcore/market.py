@@ -209,44 +209,77 @@ class StockMarket:
         tot = self.book.totals[side].get(price, 0)
         if tot <= 0:
             return 0.0
-        by_owner: dict[str, int] = {}
-        eff = 0.0
+        # cached within a step: any order added, filled or cancelled at the level changes (tot, count)
+        ckey = ("eq", side, price, tot, len(lv))
+        hit = self._cache.get(ckey)
+        if hit is not None:
+            return hit
         t_now = self.t
-        for o in lv:
-            by_owner[o.owner] = by_owner.get(o.owner, 0) + o.rem
         # Typical single-level scale: ~15 seconds of ADV
-        typical = max(500.0, self.V / 960.0)
+        typical = self.V / 960.0
+        if typical < 500.0:
+            typical = 500.0
         # Flash-cancel skepticism at this (side, price) over the last 90s
+        flash_mult = 1.0
         fc = self.flash_cancels.get((side, price))
-        fc_q = 0
         if fc:
             while fc and t_now - fc[0][0] > 90.0:
                 fc.popleft()
-            fc_q = sum(q for _, q in fc)
-        flash_mult = 0.45 if (fc_q > 0.5 * tot and fc_q > typical) else 1.0
+            if fc:
+                fc_q = sum(q for _, q in fc)
+                if fc_q > 0.5 * tot and fc_q > typical:
+                    flash_mult = 0.45
         # Trade-flow confirmation: real aggressive buying validates bid support, real selling validates ask resistance
         tfi = self.trade_flow_imbalance(60.0)
-        confirmed = (side == BUY and tfi > 0.25) or (side == SELL and tfi < -0.25)
+        confirmed = tfi > 0.25 if side == BUY else tfi < -0.25
+        # Lone huge wall: one owner > 50% of the level and > 2.5× typical (impossible if the level is small)
+        wall_q = 2.5 * typical
+        dom_owner = None
+        if tot > wall_q:
+            by_owner: dict[str, int] = {}
+            for o in lv:
+                by_owner[o.owner] = by_owner.get(o.owner, 0) + o.rem
+            half = 0.5 * tot
+            for ow, q in by_owner.items():
+                if q > half and q > wall_q:
+                    dom_owner = ow
+                    break
+        young = t_now - 20.0
+        eff = 0.0
         for o in lv:
-            age = max(0.0, t_now - o.ts)
-            age_w = 0.25 + 0.75 * min(1.0, age / 20.0)
-            if confirmed:
-                age_w = min(1.0, age_w + 0.35)
-            owner_share = by_owner[o.owner] / tot
-            # Lone huge wall (e.g. player drops a giant unexecuted bid at B1): heavily discount excess
-            if owner_share > 0.50 and by_owner[o.owner] > 2.5 * typical and len(by_owner) >= 1:
-                dom_w = 0.18 if not confirmed else 0.45
-                if age < 12.0 and not confirmed:
-                    dom_w = 0.10
+            ts = o.ts
+            if ts <= young:
+                age_w = 1.0                                   # ≥ 20 s old: full weight
             else:
-                dom_w = 1.0
-            eff += o.rem * age_w * dom_w * flash_mult
+                age = t_now - ts
+                age_w = 0.25 + 0.0375 * (age if age > 0.0 else 0.0)
+                if confirmed:
+                    age_w = age_w + 0.35 if age_w < 0.65 else 1.0
+            if dom_owner is not None and o.owner == dom_owner:
+                if confirmed:
+                    dom_w = 0.45
+                else:
+                    dom_w = 0.10 if t_now - ts < 12.0 else 0.18
+                eff += o.rem * age_w * dom_w
+            else:
+                eff += o.rem * age_w
+        eff *= flash_mult
+        self._cache[ckey] = eff
         return eff
 
     def spoof_pressure(self, side: Optional[int] = None) -> float:
         """0..1 estimate of how suspiciously 'spoofy' top-of-book is; if side is None, returns signed (BUY - SELL)."""
         if side is None:
             return self.spoof_pressure(BUY) - self.spoof_pressure(SELL)
+        ckey = ("sp", side, self.book.version)
+        hit = self._cache.get(ckey)
+        if hit is not None:
+            return hit
+        val = self._spoof_pressure(side)
+        self._cache[ckey] = val
+        return val
+
+    def _spoof_pressure(self, side: int) -> float:
         p = self.book.best(side)
         if p is None:
             return 0.0
@@ -262,6 +295,15 @@ class StockMarket:
         return min(1.0, discount)
 
     def microprice_c(self) -> float:
+        ckey = ("mp", self.book.version)
+        hit = self._cache.get(ckey)
+        if hit is not None:
+            return hit
+        val = self._microprice_c()
+        self._cache[ckey] = val
+        return val
+
+    def _microprice_c(self) -> float:
         b, a = self.book.best_bid(), self.book.best_ask()
         if b is None or a is None:
             return self.mid_c()
@@ -291,6 +333,15 @@ class StockMarket:
         return w * self.microprice_c() + (1.0 - w) * self.centre_c()
 
     def imbalance(self, levels: int = 1, credible: bool = True) -> float:
+        ckey = ("imb", levels, credible, self.book.version)
+        hit = self._cache.get(ckey)
+        if hit is not None:
+            return hit
+        val = self._imbalance(levels, credible)
+        self._cache[ckey] = val
+        return val
+
+    def _imbalance(self, levels: int, credible: bool) -> float:
         if not credible:
             qb = self.book.depth_qty(BUY, levels)
             qa = self.book.depth_qty(SELL, levels)

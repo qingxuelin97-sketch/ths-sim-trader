@@ -77,6 +77,7 @@ export interface Status {
   date: string; day_index: number; time: string; t: number; phase: string; phase_cn: string
   session_regime?: string; session_regime_cn?: string; watch_rate?: number
   speed: number; paused: boolean; auto_next_day: boolean; usd_cny?: number; indices: IndexRow[]
+  fast_forward?: { target: string; then: string | null; paused_stocks: number } | null
 }
 
 export interface Position {

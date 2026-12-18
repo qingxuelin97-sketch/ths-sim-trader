@@ -613,3 +613,7 @@ select.ot-in { padding: 0 1px; }
 /* 盘口雷达 / 跟庄猎手 */
 .dt tr.clickable { cursor: pointer; }
 .dt tr.clickable:hover td { background: #eef3fb; }
+
+/* 快进 */
+.mb-ff { padding: 0 6px; height: 17px; line-height: 15px; border: 1px solid #E9A3A3; background: #FFF4F4; color: #C41E1E; animation: mbff 1s steps(2) infinite; }
+@keyframes mbff { 50% { opacity: .55; } }
