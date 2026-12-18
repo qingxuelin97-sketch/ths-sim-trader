@@ -34,6 +34,8 @@ def build_bundle(out_path: Path) -> None:
             continue
         files[f"simcore/{py.name}"] = py.read_text(encoding="utf-8")
     data_dir = ROOT / "data"
+    for p in sorted((data_dir / "market_cache").glob("vol_profile_*.json")):
+        files[f"data/market_cache/{p.name}"] = p.read_text(encoding="utf-8")
     for rel in ("data/real_targets.json", "data/sim_calibration.json",
                 "data/universe/universe.json", "data/universe/indices.json"):
         p = ROOT / rel

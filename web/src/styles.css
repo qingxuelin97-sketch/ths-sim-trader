@@ -260,7 +260,7 @@ input, select { outline: none; }
 .ip-pad { padding: 4px 6px; }
 .ip-empty { padding: 14px 8px; text-align: center; color: #999; font-size: 12px; }
 .ip-ticks { width: 100%; border-collapse: collapse; font-size: 12px; table-layout: fixed; }
-.ip-ticks .tk-t { width: 27%; }
+.ip-ticks .tk-t { width: 33%; padding: 0 3px; }
 .ip-ticks .tk-p { width: 33%; }
 .ip-ticks .tk-v { width: 28%; }
 .ip-ticks.pt { table-layout: auto; }
@@ -479,6 +479,14 @@ select.ot-in { padding: 0 1px; }
 .w-col { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .w-empty { padding: 30px; text-align: center; color: #888; }
 .w-dim { color: #888; }
+.stmt-filter { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+.stmt-filter input, .stmt-filter select { border: 1px solid #acb6c4; background: white; padding: 3px 5px; font: inherit; }
+.stmt-filter input { width: 130px; }
+.stmt-count { margin-left: auto; }
+.stmt-note { color: #596675; font-size: 12px; line-height: 1.6; margin-top: 6px; }
+.stmt-curve { margin-top: 8px; color: #344962; font-size: 12px; }
+.stmt-curve svg { display: block; width: 100%; cursor: crosshair; fill: #576b83; }
+.save-error { position: fixed; z-index: 5000; bottom: 28px; left: 50%; transform: translateX(-50%); background: #fff5da; border: 1px solid #c77e23; padding: 6px 12px; color: #843500; }
 .w-desc { color: #555; line-height: 1.5; }
 .w-sub { font-weight: 700; color: #333; margin-top: 2px; }
 .w-list { margin: 0; padding-left: 18px; color: #555; line-height: 1.65; }
@@ -503,6 +511,12 @@ select.ot-in { padding: 0 1px; }
 .kv-v { font-weight: 700; color: #1A1A1A; text-align: right; }
 .kv-v.up { color: var(--up); }
 .kv-v.down { color: var(--down); }
+.portfolio .kv-i { flex-direction: column; align-items: flex-start; gap: 3px; padding: 6px 8px; }
+.portfolio .kv-v { max-width: 100%; overflow-wrap: anywhere; text-align: left; }
+.portfolio .kv-k { white-space: normal; }
+@media (max-width: 980px) {
+  .portfolio .kv { grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)) !important; }
+}
 .rc-role { display: flex; align-items: center; gap: 6px; font-size: 14px; }
 .rc-dot { width: 10px; height: 10px; border-radius: 50%; }
 .tool-list { display: flex; flex-wrap: wrap; gap: 4px; }

@@ -37,86 +37,12 @@ function loadPyodideScript() {
 
 const BRIDGE_PY = `
 import json
-import math
-import random
 from pathlib import Path
 from simcore import rules as R
 from simcore import views as V
-from simcore import chips as CH
-from simcore import evidence as ev
 from simcore import api as API
+from simcore.checkpoint import dump
 from simcore.engine import SimEngine
-from simcore.retail import RetailPopulation
-from simcore.agents import HotMoney, Institution, QuantAlpha, QuantMM, UserAgent, lot_of, round_lots
-from simcore.holders import build_holders, classify
-
-# Scale retail account count for crisp browser WASM boot (~1-2s) while preserving exact total cash/shares/order-size math.
-_ORIG_BUILD_AGENTS = SimEngine._build_agents
-
-def _web_build_agents(self, m):
-    spec = m.spec
-    rng = random.Random(self.rng.random())
-    P = m.prev_close / 100.0
-    P_cny = P * m.fx_rate
-    A = spec.adv_shares * P_cny
-    V_sh = spec.adv_shares
-    g = max(1.0, A / 15e8)
-    sR, sQ, sI, sH = ev.TURNOVER_SHARE_TARGET[spec.style]
-    if not spec.hot:
-        sR += sH * 0.75
-        sH *= 0.25
-    lot = lot_of(spec.board)
-    m.agents = []
-    n_orig = int(min(25000, max(2000, 5 * sR * A / (g * 0.72 * 82_000.0))))
-    n_r = min(n_orig, 1200)
-    bal_scale = n_orig / max(1, n_r)
-    divs = (spec.holders or {}).get("dividends")
-    dist = CH.build(spec.history, spec.float_shares, spec.board, dividends=divs) if spec.history else None
-    m.chips0 = dist
-    retail = RetailPopulation("R", m, random.Random(rng.random()), n_r, g, sR * A, dist)
-    if bal_scale > 1.01:
-        for i in range(n_r):
-            retail.cash[i] *= bal_scale
-            if retail.old[i] > 0:
-                retail.old[i] = max(lot, round_lots(spec.board, retail.old[i] * bal_scale))
-            if retail.debt[i] > 0:
-                retail.debt[i] *= bal_scale
-        retail._build_triggers(m)
-    m.agents.append(retail)
-    vpm = V_sh / 240.0
-    n_trades = A / (g * 60_000.0)
-    sig_trade_c = spec.sigma_d * m.prev_close / math.sqrt(max(100.0, n_trades))
-    h0 = max(0.5, 0.9 * sig_trade_c)
-    n_mm = {"large": 4, "mid": 3, "small": 2}[spec.style]
-    for k in range(n_mm):
-        base_inv = max(lot, round_lots(spec.board, 0.6 * sQ * V_sh / n_mm))
-        tick_frac = 1.0 / max(1.0, sig_trade_c)
-        touch = max(lot, round_lots(spec.board, vpm * (0.10 + 0.35 * min(1.0, tick_frac)) * 2.0 / n_mm))
-        m.agents.append(QuantMM(f"Q{k + 1}.{spec.code}", m, random.Random(rng.random()), base_inv,
-                                base_inv * P_cny * 3.0, touch, h0))
-    for k in range(2):
-        base_inv = max(lot, round_lots(spec.board, 0.1 * sQ * V_sh))
-        m.agents.append(QuantAlpha(f"Q{8 + k}.{spec.code}", m, random.Random(rng.random()), base_inv, base_inv * P_cny * 1.5,
-                                   max(lot, round_lots(spec.board, 0.06 * vpm)), 0.6))
-    n_i = {"large": 12, "mid": 6, "small": 3}[spec.style]
-    hold = max(lot, round_lots(spec.board, 20 * sI * V_sh / n_i))
-    for k in range(n_i):
-        m.agents.append(Institution(f"I{k + 1}.{spec.code}", m, random.Random(rng.random()), hold, hold * P_cny * 1.0))
-    float_cap = spec.float_shares * P_cny
-    n_h = 3 if spec.hot else 1
-    m.hot_today = False
-    m.hot_late_entry = False
-    for k in range(n_h):
-        cash = min(2e8, max(2e7, 0.005 * float_cap)) * rng.uniform(0.6, 1.4)
-        m.agents.append(HotMoney(f"H{k + 1}.{spec.code}", m, random.Random(rng.random()), cash))
-    m.agents.extend(build_holders(m, random.Random(rng.random()), dist))
-    self._attach_user_agent(m)
-    inst_pct = sum(c["pct"] for c in classify(spec) if c["kind"] == "inst")
-    inst_scale = {"large": 1.0, "mid": 0.8, "small": 0.4}[spec.style] * (0.6 if inst_pct < 2.0 else 1.0)
-    m.calib = {"g": g, "n_retail": n_r, "h0_c": h0, "shares_target": (sR, sQ, sI, sH),
-               "n_inst": n_i, "n_hot": n_h, "inst_scale": inst_scale, "inst_top10_pct": round(inst_pct, 2)}
-
-SimEngine._build_agents = _web_build_agents
 
 _STATE_PATH = Path("/tmp/ths_sim_v2_state.json")
 _eng = None
@@ -124,22 +50,18 @@ _eng = None
 def init_engine(saved_json=None):
     global _eng
     if saved_json:
-        try:
-            _STATE_PATH.write_text(saved_json, encoding="utf-8")
-            _eng = SimEngine(state_file=_STATE_PATH, load_state=True)
-            _eng.jump_to_open(4.0)
-            return True
-        except Exception:
-            pass
-    _eng = SimEngine(state_file=_STATE_PATH, load_state=False)
-    _eng.jump_to_open(4.0)
+        _STATE_PATH.write_text(saved_json, encoding="utf-8")
+        _eng = SimEngine(state_file=_STATE_PATH)
+        _eng.state_file = None  # storage belongs to the worker
+        _STATE_PATH.unlink()
+    else:
+        _eng = SimEngine(state_file=None)
+    if not saved_json or (_eng.t == 0 and _eng.prof.statement.migrated and not _eng.paused and not _eng._user_in_auction()):
+        _eng.jump_to_open(4.0)
     return True
 
 def export_state():
-    if _eng is None:
-        return None
-    _eng.save()
-    return _STATE_PATH.read_text(encoding="utf-8") if _STATE_PATH.exists() else None
+    return dump(_eng)
 
 def _sym(raw):
     s = R.normalize_symbol(raw)
@@ -291,9 +213,10 @@ def handle_rpc(method, args_json):
                 _eng.start_fast_forward(R.DAY_END)
             elif act == "auto_next_day":
                 _eng.auto_next_day = bool(val)
+            elif act == "save":
+                pass  # IndexedDB commit is awaited in the RPC handler
             elif act == "reset_account":
-                _eng.reset()
-                _eng = SimEngine(state_file=_STATE_PATH, load_state=False)
+                _eng = SimEngine(state_file=None)
                 _eng.jump_to_open(4.0)
             else:
                 raise ValueError("未知操作")
@@ -363,6 +286,30 @@ def handle_rpc(method, args_json):
         return json.dumps({"ok": False, "err": str(exc)}, ensure_ascii=False)
 `;
 
+// A full checkpoint is larger than localStorage. Save one atomic record per site.
+let database = null;
+const saveKey = new URL('.', self.location.href).pathname;
+function openStore() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('ths-sim', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('checkpoints');
+    req.onerror = () => reject(req.error);
+    req.onblocked = () => reject(new Error('无法打开存档，请关闭其他模拟交易标签页后重试'));
+    req.onsuccess = () => resolve(req.result);
+  });
+}
+
+function checkpoint(value) {
+  return new Promise((resolve, reject) => {
+    if (!database) return reject(new Error('浏览器存储不可用'));
+    const tx = database.transaction('checkpoints', value === undefined ? 'readonly' : 'readwrite');
+    const store = tx.objectStore('checkpoints');
+    const req = value === undefined ? store.get(saveKey) : store.put(value, saveKey);
+    tx.oncomplete = () => resolve(req.result);
+    tx.onabort = () => reject(tx.error || new Error('存档被中断'));
+  });
+}
+
 async function boot(savedState) {
   try {
     postBoot('正在下载 A 股行情快照与模拟内核…', 15);
@@ -400,6 +347,13 @@ async function boot(savedState) {
     postBoot('正在初始化全市场订单簿与对手盘…', 85);
     pyodide.runPython(BRIDGE_PY);
     const initFn = pyodide.globals.get('init_engine');
+    try {
+      database = await openStore();
+      savedState = (await checkpoint()) ?? savedState;
+    } catch (err) {
+      database = null; // protect any existing record if the read failed
+      self.postMessage({ type: 'save_error', message: String(err) });
+    }
     initFn(savedState || null);
     initFn.destroy?.();
     tickFn = pyodide.globals.get('tick');
@@ -427,14 +381,23 @@ function pushFrame() {
   }
 }
 
-function persistState() {
+let pendingSave;
+async function persistState() {
+  clearTimeout(pendingSave);
   if (!ready || !exportStateFn) return;
+  lastSave = performance.now();
   try {
-    const txt = exportStateFn();
-    if (txt) self.postMessage({ type: 'save_state', state: txt });
+    await checkpoint(exportStateFn());
+    self.postMessage({ type: 'saved' });
   } catch (e) {
-    // ignore
+    self.postMessage({ type: 'save_error', message: String(e) });
+    throw e;
   }
+}
+
+function scheduleSave(delay = 600) {
+  clearTimeout(pendingSave);
+  pendingSave = setTimeout(() => persistState().catch(() => {}), delay);
 }
 
 function startLoop() {
@@ -456,9 +419,8 @@ function startLoop() {
       lastPush = now;
       pushFrame();
     }
-    if (now - lastSave >= 15000) {
-      lastSave = now;
-      persistState();
+    if (now - lastSave >= 30000) {
+      persistState().catch(() => {});
     }
   }, 140);
 }
@@ -467,6 +429,10 @@ self.onmessage = async (ev) => {
   const msg = ev.data || {};
   if (msg.type === 'boot') {
     await boot(msg.savedState || null);
+    return;
+  }
+  if (msg.type === 'save') {
+    if (ready) scheduleSave(0);
     return;
   }
   if (msg.type === 'sub') {
@@ -483,16 +449,16 @@ self.onmessage = async (ev) => {
     try {
       const raw = handleRpcFn(method, JSON.stringify(args || {}));
       const parsed = JSON.parse(raw);
-      self.postMessage({ type: 'rpc_res', id, ok: parsed.ok, data: parsed.data, err: parsed.err });
-      if (method === 'watchlist' && args && args.action) persistState();
-      if (method === 'order' || method === 'cancel' || method === 'cancel_all' || method === 'control') {
-        pushFrame();
-        if (method === 'control' && args?.action === 'reset_account') {
-          self.postMessage({ type: 'clear_state' });
-        } else if (method === 'control' && (args?.action === 'next_day' || args?.action === 'run_to_close')) {
-          persistState();
-        }
+      if (parsed.ok && method === 'control' && ['save', 'reset_account', 'pause'].includes(args?.action)) {
+        await persistState();
+      } else if (parsed.ok && (['order', 'cancel', 'cancel_all', 'role_select', 'role_switch',
+          'deriv_action', 'funding_action', 'quant_action', 'mm_action', 'guide_action', 'control'].includes(method)
+          || (['watchlist', 'algo', 'sandbox', 'live'].includes(method) && args?.action
+              && !['list', 'quote', 'view', 'status', 'ingest'].includes(args.action)))) {
+        scheduleSave();
       }
+      self.postMessage({ type: 'rpc_res', id, ok: parsed.ok, data: parsed.data, err: parsed.err });
+      if (['order', 'cancel', 'cancel_all', 'control'].includes(method)) pushFrame();
     } catch (e) {
       self.postMessage({ type: 'rpc_res', id, ok: false, err: String(e?.message || e) });
     }

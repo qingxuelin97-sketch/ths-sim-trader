@@ -47,6 +47,8 @@ export function TradePanel() {
               <T id="orders" label="当日委托" sub />
               <T id="fills" label="当日成交" sub />
               <T id="hist" label="历史成交" sub />
+              <button className="tp-node sub" onClick={() => openWin('portfolio', 'ledger')}>资金流水</button>
+              <button className="tp-node sub" onClick={() => openWin('portfolio', 'performance')}>盈亏分析</button>
               <T id="other" label="其他持仓" sub />
             </>
           )}
@@ -369,7 +371,7 @@ function AssetLine() {
     ['可用金额', fmt.cash(a?.available)],
     ['冻结金额', fmt.cash(a?.frozen)],
     ['股票市值', fmt.cash(a?.market_value)],
-    ['总资产', fmt.cash(a?.equity)],
+    ['净资产', fmt.cash(a?.equity)],
     ['浮动盈亏', <span className={sgn(fl)}>{fmt.cash(fl)}</span>],
   ]
   return (
@@ -591,10 +593,10 @@ function FundsTab() {
   const a = account
   const pos = (a?.positions ?? []).filter((p) => p.total > 0)
   const fl = pos.reduce((s, p) => s + p.pnl, 0)
-  const today = pos.reduce((s, p) => s + p.today_pnl, 0)
+  const today = a?.today_pnl ?? 0
   const items: [string, ReactNode][] = [
     ['资金余额', fmt.cash(a?.cash)], ['可用金额', fmt.cash(a?.available)], ['冻结金额', fmt.cash(a?.frozen)],
-    ['股票市值', fmt.cash(a?.market_value)], ['总资产', fmt.cash(a?.equity)], ['初始资金', fmt.cash(a?.initial)],
+    ['股票市值', fmt.cash(a?.market_value)], ['净资产', fmt.cash(a?.equity)], ['期初净资产', fmt.cash(a?.initial)],
     ['浮动盈亏', <span className={sgn(fl)}>{fmt.cash(fl)}</span>], ['当日盈亏', <span className={sgn(today)}>{fmt.cash(today)}</span>],
     ['总盈亏', <span className={sgn(a?.total_pnl)}>{fmt.cash(a?.total_pnl)}</span>], ['累计费用', fmt.cash(a?.fees)],
   ]

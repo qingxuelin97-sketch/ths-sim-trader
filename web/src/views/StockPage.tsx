@@ -302,11 +302,11 @@ function TickList({ ticks, pc, unit }: { ticks: Tick[]; pc?: number; unit: strin
       ref={ref}
       onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollTop + el.clientHeight >= el.scrollHeight - 4 }}
     >
-      <table className="ip-ticks num">
+      <table className="ip-ticks num" title={unit === '手' ? '按行情频率合并，显示末价、合计成交量和净主动方向' : '成交明细'}>
         <tbody>
           {list.map((t, i) => (
             <tr key={`${t.time}-${i}`}>
-              <td className="tk-t">{t.time.slice(0, 5)}</td>
+              <td className="tk-t">{t.time}</td>
               <td className={`tk-p ${cls(t.price, pc)}`}>{t.price.toFixed(2)}</td>
               <td className={`tk-v ${t.dir === 'B' ? 'up' : t.dir === 'S' ? 'down' : 'flat'} ${t.amt >= 1e6 ? 'tk-big' : ''}`}>{t.vol}</td>
               <td className={`tk-d ${t.dir === 'B' ? 'up' : t.dir === 'S' ? 'down' : 'flat'}`}>{t.dir}</td>
@@ -334,20 +334,12 @@ function usePoll<T>(fn: () => Promise<T>, deps: unknown[], ms: number): T | null
 
 /** 价：分价表（由逐笔成交汇总） */
 function PriceTable({ sym, pc }: { sym: string; pc?: number }) {
-  const ticks = usePoll(() => api.ticks(sym, 1000), [sym], 5000)
+  const ticks = usePoll(() => api.x<{ p: number; v: number; b: number; s: number }[]>('price_volume', { symbol: sym }), [sym], 5000)
   const rows = useMemo(() => {
-    const m = new Map<number, { v: number; b: number; s: number }>()
-    for (const t of ticks ?? []) {
-      const r = m.get(t.price) ?? { v: 0, b: 0, s: 0 }
-      r.v += t.vol
-      if (t.dir === 'B') r.b += t.vol
-      else if (t.dir === 'S') r.s += t.vol
-      m.set(t.price, r)
-    }
-    const arr = [...m.entries()].sort((a, b) => b[0] - a[0])
-    const tot = arr.reduce((s, [, r]) => s + r.v, 0) || 1
-    const mx = Math.max(1, ...arr.map(([, r]) => r.v))
-    return arr.map(([p, r]) => ({ p, ...r, pct: (r.v / tot) * 100, w: (r.v / mx) * 100 }))
+    const arr = ticks ?? []
+    const tot = arr.reduce((s, r) => s + r.v, 0) || 1
+    const mx = Math.max(1, ...arr.map(r => r.v))
+    return arr.map(r => ({ ...r, pct: (r.v / tot) * 100, w: (r.v / mx) * 100 }))
   }, [ticks])
   return (
     <div className="ip-scroll">

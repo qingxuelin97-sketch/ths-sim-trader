@@ -65,9 +65,14 @@ class SimEngine:
             # in the browser: a few stocks in full simulation, the rest of the market in the fast layer
             symbols = symbols or browser.BROWSER_SEED
             l1_extra_cap = min(l1_extra_cap, browser.BROWSER_L1_EXTRA)
+        self.state_file = state_file
+        saved = self._load() if load_state and state_file is not None else None
+        if saved and saved.get("version") == 3:
+            from .checkpoint import restore
+            restore(self, saved)
+            return
         self.seed = seed
         self.rng = random.Random(seed)
-        self.state_file = state_file
         self._oid = 0
         self.regulator = Regulator(self)
         self.mainforce = MainForceManager(self)
@@ -135,7 +140,6 @@ class SimEngine:
                                      "last": pc, "idio": 0.0, "history": hist[-250:]})
         self.markets: dict[str, StockMarket] = {}
         self.user_agents: dict[str, UserAgent] = {}
-        saved = self._load() if (load_state and state_file is not None) else None
         for i, spec in enumerate(self.specs):
             m = StockMarket(spec, self, seed * 1000 + i)
             m.style_exp = self._style_exp(spec.symbol)
@@ -152,11 +156,18 @@ class SimEngine:
             self._build_agents(m)
         for prof in self.profiles.values():
             prof.funding.configure_for_role(prof.role_id, prof.initial)
+            prof.statement.open(prof.funding.own_equity_init)
         self._start_day(first=True)
         for prof in list(self.profiles.values()):          # positions keep full simulation
+            for s in sorted(prof.algos.active_symbols()):
+                self.ensure_l1(s)
             for s, h in list(prof.account.holdings.items()):
                 if h.total > 0 and s not in self.markets and self.in_market(s):
                     self.ensure_l1(s)
+            if prof.statement.migrated:
+                prof.statement.day_start = prof.equity()
+                prof.statement.points.clear()
+                prof.statement.sample(prof)
 
     # ------------------------------------------------------------------ role accounts
     @property
@@ -175,6 +186,7 @@ class SimEngine:
         return self.prof.account
 
     def _set_user(self, v: Account) -> None:
+        v.statement = self.prof.statement
         self.prof.account = v
 
     user = property(_get_user, _set_user)
@@ -224,10 +236,22 @@ class SimEngine:
         m.agents = []
         # 散户
         n_r = int(min(25000, max(2000, 5 * sR * A / (g * 0.72 * 82_000.0))))
+        from .browser import in_browser
+        # Keep the same aggregate funding and T+1 rules in the smaller browser population.
+        n_orig = n_r
+        if in_browser():
+            n_r = min(1200, n_orig)
         divs = (spec.holders or {}).get("dividends")
         dist = CH.build(spec.history, spec.float_shares, spec.board, dividends=divs) if spec.history else None
         m.chips0 = dist
         retail = RetailPopulation("R", m, random.Random(rng.random()), n_r, g, sR * A, dist)
+        if n_orig > n_r:
+            scale = n_orig / n_r
+            for i in range(n_r):
+                retail.cash[i] *= scale
+                retail.debt[i] *= scale
+                if retail.old[i]:
+                    retail.old[i] = max(lot, round_lots(spec.board, retail.old[i] * scale))
         m.agents.append(retail)
         # 量化做市
         vpm = V / 240.0
@@ -396,6 +420,8 @@ class SimEngine:
             idx["prev_close"] = idx["last"]
         for prof in self.profiles.values():
             prof.account.roll_day()
+            # Expire stock orders without releasing collateral on open contracts.
+            prof.account.frozen_cash = prof.derivatives.locked_margin()
             prof.preopen = []
             for o in list(prof.orders.values()):
                 if o["status"] in ("已报", "部成", "暂存"):
@@ -405,6 +431,7 @@ class SimEngine:
             prof.quant_sys.end_of_day()
             prof.role.end_of_day(deriv_res, fund_res)
             prof.algos.end_of_day()
+            prof.statement.sample(prof, close=True)
         self.save()
         self.emit({"type": "close", "day": self.day_index, "date": self.date})
 
@@ -448,6 +475,8 @@ class SimEngine:
     def next_day(self) -> None:
         if self.t < R.DAY_END:
             self.run_until(R.DAY_END)
+        for prof in self.profiles.values():
+            prof.statement.day_start = prof.equity() - prof.statement.net_subscriptions
         self.day_index += 1
         self.date = _next_weekday(_dt.date.fromisoformat(self.date)).isoformat()
         self._start_day()
@@ -504,6 +533,8 @@ class SimEngine:
             step_futures_basis(self, h)
             self._mwcb_check()
             for prof in list(self.profiles.values()):
+                if self.t < R.DAY_END and self.t >= prof.statement.next_sample:
+                    prof.statement.sample(prof)
                 prof.quant_sys.step(h)
                 prof.role.step(h)
                 if prof.algos.tasks:
@@ -573,6 +604,8 @@ class SimEngine:
         if self.l0 is None or sym not in self.l0.index:
             return True
         for prof in self.profiles.values():
+            if prof.needs_quotes(sym):
+                return True
             h = prof.account.holdings.get(sym)
             if h is not None and (h.total > 0 or h.frozen > 0):
                 return True
@@ -776,6 +809,8 @@ class SimEngine:
         if sym in self._seed_syms or self.l0 is None or sym not in self.l0.index:
             return True
         for prof in self.profiles.values():
+            if prof.needs_quotes(sym):
+                return True
             h = prof.account.holdings.get(sym)
             if h is not None and (h.total > 0 or h.frozen > 0):
                 return True
@@ -868,7 +903,10 @@ class SimEngine:
             rec["avg_price"] = round(rec["amount"] / rec["filled"], 3)
             rec["status"] = "已成" if rec["filled"] >= rec["qty"] else "部成"
             m = self.markets[rec["symbol"]]
-            fee = sum(UserAgent.fees.calc(o.side, amt * m.fx_rate))
+            # Settlement has already posted the incremental commission for this fill.
+            entry = prof.statement.entries[-1]
+            entry.update(oid=o.oid, time=R.clock_str(m.t))
+            fee = entry["fee"]
             f = {"time": R.clock_str(m.t), "date": self.date, "oid": o.oid, "symbol": rec["symbol"],
                  "name": rec["name"], "side": rec["side"], "price": price / 100.0, "qty": qty,
                  "amount": round(amt, 2), "fee": round(fee, 2), "role": prof.role_id}
@@ -1003,75 +1041,21 @@ class SimEngine:
     def save(self) -> None:
         if self.state_file is None:
             return
-        from .holders import HolderBase
-        holder_state: dict[str, dict[str, Any]] = {}
-        for s, m in self.markets.items():
-            hs: dict[str, Any] = {}
-            for a in m.agents:
-                if isinstance(a, HolderBase):
-                    item: dict[str, Any] = {
-                        "old": a.acct.h(s).old,
-                        "sold_log": list(a.sold_log),
-                    }
-                    if getattr(a, "plan", None) is not None:
-                        item["plan"] = dict(a.plan)
-                    hs[a.aid] = item
-            if hs:
-                holder_state[s] = hs
-        data = {
-            "version": 2, "day_index": self.day_index, "date": self.date,
-            "profiles": {rid: self._profile_state(p) for rid, p in self.profiles.items()},
-            "active_role": self.active_role,
-            "stocks": {s: {"prev_close": m.prev_close, "fv": m.fv, "belief": m.belief,
-                           "vol_z": m.vol_z, "S_slow": m.S_slow,
-                           "sim_history": [b for b in m.history if b.get("sim")][-400:]}
-                       for s, m in self.markets.items()},
-            "holders_state": holder_state,
-            "indices": {i["symbol"]: {"prev_close": i["prev_close"],
-                                      "sim_history": [b for b in i["history"] if b.get("sim")][-400:]}
-                        for i in self.index_state},
-            "regulator": self.regulator.state(),
-            "mainforce": self.mainforce.state(),
-            "live": self.live.state(),
-            "watchlist": self.watchlist,
-        }
-        if self.l0 is not None:
-            try:
-                p = self._l0_state_file()
-                tmp = p.with_suffix(".tmp")
-                tmp.write_text(json.dumps(self.l0.state(), ensure_ascii=False, separators=(",", ":")),
-                               encoding="utf-8")
-                tmp.replace(p)
-            except OSError:
-                pass
-        try:
-            self.state_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.state_file.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(self.state_file)
-        except OSError:
-            pass
+        from .checkpoint import dump
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_file.with_suffix(".tmp")
+        tmp.write_text(dump(self), encoding="utf-8")
+        tmp.replace(self.state_file)
 
     def _load(self) -> Optional[dict]:
-        try:
-            if self.state_file and self.state_file.exists():
-                d = json.loads(self.state_file.read_text(encoding="utf-8"))
-                if d.get("version") == 2:
-                    return d
-        except Exception:
+        if not self.state_file or not self.state_file.exists():
             return None
-        return None
+        data = json.loads(self.state_file.read_text(encoding="utf-8"))
+        if data.get("version") not in (2, 3):
+            raise ValueError("模拟存档版本无法识别，已保留原文件")
+        return data
 
-    @staticmethod
-    def _profile_state(p: Profile) -> dict[str, Any]:
-        u = p.account
-        return {"tier": p.tier, "initial": p.initial, "cash": u.cash, "realized": u.realized_pnl,
-                "fees": u.fees_paid, "opened_day": p.opened_day, "opened_date": p.opened_date,
-                "style": p.role.public_fund_style, "prog_reported": p.prog_reported,
-                "holdings": {s: {"old": h.old + h.new, "cost": h.cost}
-                             for s, h in u.holdings.items() if h.total > 0},
-                "fills": p.fills[-500:], "algos": p.algos.state()}
-
+    # Version 2 saved an end-of-day summary. Only these legacy saves need a day roll.
     def _restore_profiles(self, d: dict) -> None:
         profs = d.get("profiles")
         if not profs:                         # older save: one account under the saved role
@@ -1098,6 +1082,7 @@ class SimEngine:
                 x.old = int(h["old"])
                 x.cost = float(h["cost"])
             prof.fills = list(st.get("fills", []))
+            prof.statement.migrated = True
             prof.opened_day = int(st.get("opened_day", 0))
             prof.opened_date = str(st.get("opened_date", self.date))
             prof.role.public_fund_style = str(st.get("style", "equity"))
@@ -1198,6 +1183,7 @@ class SimEngine:
         self.profiles[role_id] = prof
         self.active_role = role_id
         prof.role.open_account(quick_deploy=quick_deploy)
+        prof.statement.open(prof.funding.own_equity_init)
         return {"ok": True, "role_id": role_id, "tier": ti, "capital": cap, "reopened": True,
                 "msg": f"「{ROLES[role_id]['short']}」账户已按{tiers[ti]['label']}开立"}
 

@@ -157,7 +157,7 @@ class RetailPopulation(Agent):
         self.lo_seen = m.prev_close
         self.hi_seen = m.prev_close
         self.react: list[tuple[float, int, int, str]] = []
-        self._seq = itertools.count()
+        self._seq = 0  # tie-breaker saved with the reaction queue
         self.down_days = 0
         self._dip_done = False
         self._contra = 0.0
@@ -232,8 +232,12 @@ class RetailPopulation(Agent):
         if self.old[i] + self.new[i] <= 0:
             self.cost[i] = 0.0
             self.hi[i] = 0.0
+            # Outstanding debt after liquidation is covered by free cash, never erased.
+            cover = min(self.debt[i], max(0.0, self.cash[i] - self.fcash[i]))
+            self.cash[i] -= cover
+            self.debt[i] -= cover
+        if self.debt[i] <= 0:
             self.margin[i] = 0
-            self.debt[i] = 0.0
 
     # day cycle -------------------------------------------------------------------
     def on_day_end(self, m: "StockMarket") -> None:
@@ -326,7 +330,8 @@ class RetailPopulation(Agent):
                     self._schedule(m, R.T_0930 + rng.uniform(0, 600), i, "forced")
 
     def _schedule(self, m: "StockMarket", t: float, i: int, kind: str) -> None:
-        heapq.heappush(self.react, (t, next(self._seq), i, kind))
+        heapq.heappush(self.react, (t, self._seq, i, kind))
+        self._seq += 1
 
     def _trigger(self, m: "StockMarket", i: int, kind: str) -> None:
         p = RETAIL_TYPES[self.typ[i]]
@@ -414,8 +419,6 @@ class RetailPopulation(Agent):
             o = r.get("order") if r.get("ok") else None
             if o is not None and o.rem > 0 and o.oid in m.book.orders:
                 heapq.heappush(self.expiry, (m.t + 60.0 + rng.expovariate(1.0 / 2400.0), o.oid))
-            if kind == "forced" and o is not None:
-                self.margin[i] = 0
 
     def _dip_bids(self, m: "StockMarket") -> None:
         """低吸：开盘后在心理价位预埋买单——前一日收盘下方若干个波动、整数关口、近 20 日低点。"""

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Optional
 
@@ -50,7 +51,20 @@ class ControlReq(BaseModel):
 
 
 def create_app(engine: Optional[SimEngine] = None, run_loop: bool = True) -> FastAPI:
-    app = FastAPI(title="THS-Sim v2 · A股高拟真模拟交易", version="2.0.0")
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        eng()
+        task = asyncio.create_task(loop()) if run_loop else None
+        try:
+            yield
+        finally:
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+            eng().save()
+
+    app = FastAPI(title="THS-Sim v2 · A股高拟真模拟交易", version="2.0.0", lifespan=lifespan)
     state: dict[str, Any] = {"eng": engine}
     clients: dict[WebSocket, dict[str, Any]] = {}
 
@@ -107,18 +121,6 @@ def create_app(engine: Optional[SimEngine] = None, run_loop: bool = True) -> Fas
                 dead.append(ws)
         for ws in dead:
             clients.pop(ws, None)
-
-    @app.on_event("startup")
-    async def _startup() -> None:
-        eng()
-        if run_loop:
-            app.state.loop_task = asyncio.create_task(loop())
-
-    @app.on_event("shutdown")
-    async def _shutdown() -> None:
-        e = state["eng"]
-        if e is not None:
-            e.save()
 
     # ------------------------------------------------------------------ market
     @app.get("/api/status")
@@ -255,6 +257,13 @@ def create_app(engine: Optional[SimEngine] = None, run_loop: bool = True) -> Fas
             e.start_fast_forward(R.DAY_END)
         elif a == "auto_next_day":
             e.auto_next_day = bool(req.value)
+        elif a == "save":
+            if e.state_file is None:
+                raise HTTPException(400, "当前服务未配置存档位置")
+            try:
+                e.save()
+            except OSError as exc:
+                raise HTTPException(500, "写入存档失败，请检查磁盘空间和权限") from exc
         elif a == "reset_account":
             e.reset()
             state["eng"] = SimEngine(load_state=False)
@@ -282,7 +291,8 @@ def create_app(engine: Optional[SimEngine] = None, run_loop: bool = True) -> Fas
         return JSONResponse(r, status_code=200 if r.get("ok") else 400)
 
     # ------------------------------------------------------------- shared dispatcher (also used by the browser build)
-    @app.api_route("/api/x/{method}", methods=["GET", "POST"])
+    @app.get("/api/x/{method}")
+    @app.post("/api/x/{method}")
     async def api_x(method: str, request: Request) -> JSONResponse:
         from . import api as API
         args: dict[str, Any] = dict(request.query_params)

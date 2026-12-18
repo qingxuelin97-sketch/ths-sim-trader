@@ -16,6 +16,7 @@ from collections import deque
 from typing import TYPE_CHECKING, Any, Optional
 
 from .accounts import Account
+from .statement import Statement
 
 if TYPE_CHECKING:
     from .engine import SimEngine
@@ -108,7 +109,8 @@ class Profile:
         self.owner = ROLE_OWNER[role_id]
         self.kind, self.kind_cn = ACCOUNT_KIND[role_id]
         self.tier = int(tier)
-        self.account = Account(self.owner, "U", float(capital))
+        self.statement = Statement(eng, float(capital))
+        self.account = Account(self.owner, "U", float(capital), statement=self.statement)
         self.initial = float(capital)
         self.orders: dict[int, dict[str, Any]] = {}
         self.fills: list[dict[str, Any]] = []
@@ -126,11 +128,12 @@ class Profile:
         self.algos = AlgoBook(eng, self)     # 条件单与算法单（每个身份账户各一本）
 
     # -- summary for the role switcher -------------------------------------------------
+    def needs_quotes(self, symbol: str) -> bool:
+        return (symbol in self.algos.active_symbols() or symbol in self.derivatives.shorts or
+                any(op.underlying == symbol for op in self.derivatives.options.values()))
+
     def equity(self) -> float:
-        try:
-            return float(self.derivatives.total_net_equity())
-        except Exception:
-            return self.account.cash
+        return float(self.funding.main_force_own_equity())
 
     def summary(self) -> dict[str, Any]:
         from .roles import ROLES
@@ -142,7 +145,7 @@ class Profile:
         return {
             "role_id": self.role_id, "name": meta["name"], "short": meta["short"], "owner": self.owner,
             "kind": self.kind, "kind_cn": self.kind_cn, "tier": self.tier, "tier_name": tier["name"],
-            "initial": round(self.initial, 2), "equity": round(eq, 2),
-            "pnl": round(eq - self.initial, 2), "positions": n_pos, "live_orders": live,
+            "initial": round(self.statement.basis, 2), "equity": round(eq, 2),
+            "pnl": round(self.statement.profit(eq), 2), "positions": n_pos, "live_orders": live,
             "opened_date": self.opened_date,
         }

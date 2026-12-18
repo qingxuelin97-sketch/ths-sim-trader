@@ -9,6 +9,9 @@ cash; that is what keeps counterparties from being "invincible".
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Optional
+
+from .statement import Statement
 
 
 @dataclass
@@ -19,6 +22,7 @@ class Holding:
     cost: float = 0.0     # 持仓总成本（含费用）
     bought_today: int = 0
     sold_today: int = 0
+    net_cash_today: float = 0.0
 
     @property
     def total(self) -> int:
@@ -41,6 +45,13 @@ class Account:
     holdings: dict[str, Holding] = field(default_factory=dict)
     realized_pnl: float = 0.0
     fees_paid: float = 0.0
+    statement: Optional[Statement] = field(default=None, repr=False, compare=False)
+
+    def post_cash(self, delta: float, kind: str, symbol: str = "", qty: int = 0,
+                  fee: float = 0.0, realized: float = 0.0, flow: bool = False) -> None:
+        self.cash += delta
+        if self.statement is not None:
+            self.statement.post(kind, delta, self.cash, symbol, qty, fee, realized, flow)
 
     def h(self, sym: str) -> Holding:
         x = self.holdings.get(sym)
@@ -78,7 +89,7 @@ class Account:
     def settle_buy(self, sym: str, qty: int, price: float, fee: float, reserved: float) -> None:
         amount = qty * price
         self.release_buy(reserved)
-        self.cash -= amount + fee
+        self.post_cash(-amount - fee, "买入", sym, qty, fee)
         self.fees_paid += fee
         h = self.h(sym)
         # US equities settle T+0 (immediately sellable); A-shares follow strict T+1
@@ -88,6 +99,7 @@ class Account:
             h.new += qty
         h.cost += amount + fee
         h.bought_today += qty
+        h.net_cash_today -= amount + fee
 
     def settle_sell(self, sym: str, qty: int, price: float, fee: float) -> float:
         h = self.h(sym)
@@ -97,9 +109,10 @@ class Account:
         h.old -= qty
         h.cost -= avg * qty
         h.sold_today += qty
-        self.cash += amount - fee
+        h.net_cash_today += amount - fee
         self.fees_paid += fee
         pnl = amount - fee - avg * qty
+        self.post_cash(amount - fee, "卖出", sym, -qty, fee, pnl)
         self.realized_pnl += pnl
         if h.total <= 0:
             h.cost = 0.0
@@ -114,6 +127,7 @@ class Account:
             h.frozen = 0
             h.bought_today = 0
             h.sold_today = 0
+            h.net_cash_today = 0.0
 
     def equity(self, prices: dict[str, float]) -> float:
         v = self.cash

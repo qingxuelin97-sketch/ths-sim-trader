@@ -5,6 +5,7 @@ export interface BootState {
   ready: boolean
   stage: string
   pct: number
+  saveError?: string | null
   error: string | null
 }
 
@@ -68,10 +69,12 @@ class WorkerBridge {
         this.emitBoot()
       } else if (m.type === 'frame' && m.data) {
         for (const cb of this.frameListeners) cb(m.data as Frame)
-      } else if (m.type === 'save_state' && typeof m.state === 'string') {
-        try { localStorage.setItem(LS_STATE, m.state) } catch { /* quota */ }
-      } else if (m.type === 'clear_state') {
-        try { localStorage.removeItem(LS_STATE) } catch { /* ignore */ }
+      } else if (m.type === 'saved' || m.type === 'save_error') {
+        if (m.type === 'saved') {
+          try { localStorage.removeItem(LS_STATE) } catch { /* legacy data */ }
+        }
+        this.bootState = { ...this.bootState, saveError: m.type === 'saved' ? null : m.message }
+        this.emitBoot()
       } else if (m.type === 'rpc_res') {
         const p = this.pending.get(m.id)
         if (!p) return
@@ -87,6 +90,9 @@ class WorkerBridge {
     let savedState: string | null = null
     try { savedState = localStorage.getItem(LS_STATE) } catch { /* ignore */ }
     this.worker.postMessage({ type: 'boot', savedState })
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) this.worker?.postMessage({ type: 'save' })
+    })
   }
 
   async rpc<T>(method: string, args: Record<string, unknown> = {}): Promise<T> {

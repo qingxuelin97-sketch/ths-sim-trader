@@ -114,6 +114,11 @@ class StockMarket:
         self.outer = 0
         self.inner = 0
         self.tape: deque = deque(maxlen=4000)
+        # Raw aggressors drive signals. Published A-share prints combine fills
+        # within one feed interval, never crossing an auction or lunch break.
+        self.prints: deque = deque(maxlen=6000)
+        self.print_rate = ev.PRINTS_PER_MIN.get(self.sym, ev.DEFAULT_PRINTS_PER_MIN)
+        self.price_volume: dict[int, list[int]] = {}
         self.bars: list[Optional[dict]] = [None] * 241
         self.class_vol = {c: 0 for c in CLASSES}
         self.class_amt = {c: 0.0 for c in CLASSES}
@@ -706,6 +711,10 @@ class StockMarket:
     def _record_trade(self, f: Fill) -> None:
         p = f.price
         q = f.qty
+        row = self.price_volume.setdefault(p, [0, 0, 0])
+        row[f.aggressor] += q  # index 0 auction, 1 buy, -1 sell
+        if not self.is_us:
+            self._publish_fill(f)
         amt = p / 100.0 * q
         self.last = p
         if self.open is None:
@@ -740,6 +749,21 @@ class StockMarket:
         bar["a"] += amt
         if f.aggressor == 0:
             self.tape.append((self.t, p, q, 0, "A"))
+
+    def _publish_fill(self, fill: Fill) -> None:
+        """Use the last price, true turnover and net aggressive side of the interval."""
+        if not fill.aggressor:
+            slot = -1 if self.t < R.T_0930 else -2
+        else:
+            start = R.T_0930 if self.t < R.T_1300 else R.T_1300
+            slot = start + int((self.t - start) * self.print_rate / 60)
+        if not self.prints or self.prints[-1][0] != slot:
+            self.prints.append([slot, self.t, fill.price, 0, 0, 0])
+        row = self.prints[-1]
+        row[1], row[2] = self.t, fill.price
+        row[3] += fill.qty
+        row[4] += fill.qty * fill.aggressor
+        row[5] += fill.price * fill.qty
 
     # ------------------------------------------------------------- auctions
     def _auction(self, final: bool) -> None:
