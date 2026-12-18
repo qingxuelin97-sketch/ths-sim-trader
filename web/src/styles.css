@@ -648,3 +648,65 @@ select.ot-in { padding: 0 1px; }
 .algo-form label { display: flex; align-items: center; justify-content: space-between; gap: 6px; color: #555; }
 .algo-form input, .algo-form select { width: 120px; height: 20px; }
 .algo-log { max-height: 140px; overflow: auto; color: #555; font-size: 12px; line-height: 18px; }
+
+/* 研究窗口（选股 / 回测 / 配对 / 相关 / 轮动） */
+.rx-conds { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px 14px; }
+.rx-cond { display: flex; align-items: center; gap: 4px; }
+.rx-cond .rx-cl { width: 82px; flex: none; color: #555; white-space: nowrap; }
+.rx-cond .ot-in { width: 64px; flex: 1; min-width: 0; }
+.rx-sort th { cursor: pointer; user-select: none; }
+.rx-sort th.sorted { color: #B8161B; }
+.rx-split { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 10px; align-items: start; }
+.rx-split.wide { grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); }
+.rx-form { display: flex; flex-direction: column; gap: 5px; padding: 8px; border: 1px solid var(--line2); background: #FAFAFA; }
+.rx-form > .btn { margin-top: 4px; height: 26px; }
+.rx-f { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.rx-f > span:first-child { width: 96px; flex: none; color: #555; white-space: nowrap; }
+.rx-f > .ot-in, .rx-f > select { flex: 1; min-width: 0; }
+.rx-f.chk { color: #555; }
+.rx-out { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.rx-title { font-weight: 700; color: #1A1A1A; font-size: 13px; }
+.rx-corr td { text-align: center; min-width: 58px; }
+.rx-corr th { text-align: center; }
+.rx-corr .rx-rowh { font-weight: 700; color: #333; background: #FAFAFA; }
+.rx-corr tr.rx-vol td { border-top: 1px solid var(--line2); color: #555; }
+.rx-scale { display: flex; align-items: center; gap: 8px; color: #666; font-size: 12px; }
+.rx-scale i { width: 180px; height: 10px; border: 1px solid #DDD; display: inline-block; }
+
+/* 研究图表 */
+.rx-chart { display: flex; flex-direction: column; gap: 4px; }
+.rx-legend { display: flex; align-items: center; gap: 16px; color: #666; font-size: 12px; }
+.rx-lg { display: inline-flex; align-items: center; gap: 5px; }
+.rx-lg > i { width: 18px; display: inline-block; border-radius: 1px; }
+.rx-bs { display: inline-block; width: 15px; height: 15px; line-height: 15px; border-radius: 50%; color: #fff; text-align: center; font-size: 10px; margin: 0 3px 0 6px; }
+.rx-bs.up-bg { background: var(--up); }
+.rx-bs.down-bg { background: var(--down); }
+.rx-plot { position: relative; }
+.rx-plot svg { display: block; width: 100%; height: auto; outline: none; cursor: crosshair; font-family: var(--num); }
+.rx-plot svg:focus-visible { box-shadow: inset 0 0 0 1px #3C78D8; }
+.rx-tick { fill: #666; font-size: 12px; }
+.rx-q { fill: #999; font-size: 12px; }
+.rx-name { fill: #191919; font-size: 12px; }
+.rx-name.dim { fill: #AAA; }
+.rx-bs-t { fill: #fff; font-size: 10px; font-weight: 700; pointer-events: none; }
+.rx-tip {
+  position: absolute; top: 26px; z-index: 3; min-width: 140px; padding: 4px 8px; pointer-events: none;
+  background: rgba(255, 255, 255, 0.97); border: 1px solid #8C8C8C; box-shadow: 1px 1px 3px rgba(0, 0, 0, 0.12); font-size: 12px;
+}
+.rx-tip-d { color: #666; margin-bottom: 2px; }
+.rx-tip-r { display: flex; align-items: center; gap: 6px; line-height: 18px; }
+.rx-tip-r > i { width: 12px; height: 2px; display: inline-block; flex: none; }
+.rx-tip-r > b { color: #191919; font-variant-numeric: tabular-nums; }
+.rx-tip-r > span { color: #666; }
+
+/* K 线盲练 */
+.tr-main { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 10px; height: 470px; }
+.tr-chart { display: flex; flex-direction: column; min-width: 0; min-height: 0; border: 1px solid var(--line2); }
+.tr-chart > .chart { min-height: 0; }
+.tr-side { display: flex; flex-direction: column; gap: 8px; min-width: 0; overflow: auto; }
+.tr-acts { display: flex; flex-direction: column; gap: 6px; }
+.tr-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.tr-acts .btn { height: 28px; }
+.dt tr.rx-row { cursor: pointer; }
+.rx-list { display: flex; flex-direction: column; gap: 4px; }
+.rx-list textarea { height: auto; resize: vertical; padding: 3px 4px; line-height: 1.4; }

@@ -13,6 +13,9 @@ import { LiveWin } from '../windows/LiveWin'
 import { HunterWin, RadarWin } from '../windows/RadarWin'
 import { AlgoWin } from '../windows/AlgoWin'
 import { BoardWin } from '../windows/BoardWin'
+import { AlertsWin } from '../windows/AlertsWin'
+import { ResearchWin } from '../windows/ResearchWin'
+import { TrainerWin } from '../windows/TrainerWin'
 import { RoleCenter } from '../windows/RoleCenter'
 import { SandboxWin } from '../windows/SandboxWin'
 import { ShortLine } from '../windows/ShortLine'
@@ -38,6 +41,9 @@ const DEFS: Record<WinId, WinDef> = {
   board: { title: '董事会与考核', w: 1180, h: 780, render: (t) => <BoardWin tab={t} /> },
   radar: { title: '盘口雷达（公开盘口推断主力手法）', w: 1080, h: 640, render: () => <RadarWin /> },
   hunter: { title: '主力跟庄猎手（全市场公开信息扫描）', w: 1180, h: 680, render: () => <HunterWin /> },
+  research: { title: '研究：选股 · 回测 · 配对 · 轮动', w: 1240, h: 800, render: (t, set) => <ResearchWin tab={t} onTab={set} /> },
+  trainer: { title: 'K线盲练', w: 1180, h: 800, render: (t, set) => <TrainerWin tab={t} onTab={set} /> },
+  alerts: { title: '预警', w: 1000, h: 620, render: () => <AlertsWin /> },
 }
 
 function WinFrame({ win, top }: { win: WinState; top: boolean }) {

@@ -145,7 +145,8 @@ def pairs(eng, args, cutoff, days):
     half = -math.log(2) / math.log(phi) if phi is not None and 0 < phi < 1 else None
     z = [round(v / sd, 5) if sd > 1e-10 else None for v in residual]
     log_corr = _corr(xs, ys)
-    return {"symbol_a": a, "symbol_b": b, "observations": len(dates), "as_of": dates[-1],
+    return {"symbol_a": a, "symbol_b": b, "name_a": _info(eng, a)[0], "name_b": _info(eng, b)[0],
+            "observations": len(dates), "as_of": dates[-1],
             "beta": round(beta, 6), "alpha": round(alpha, 6),
             "r_squared": round(log_corr**2, 6) if log_corr is not None else None,
             "return_correlation": _corr(_returns(pa), _returns(pb)),
@@ -162,7 +163,8 @@ def correlation(eng, args, cutoff, days):
     if len(dates) < 21:
         raise ValueError("至少需要 21 个共同收盘价")
     ret = [_returns(c) for c in closes]
-    return {"symbols": syms, "observations": len(dates)-1, "from": dates[0], "as_of": dates[-1],
+    return {"symbols": syms, "names": [_info(eng, s)[0] for s in syms],
+            "observations": len(dates)-1, "from": dates[0], "as_of": dates[-1],
             "matrix": [[_corr(a, b) for a in ret] for b in ret],
             "annualized_vol_pct": [round(stats.stdev(r) * math.sqrt(250) * 100, 4) for r in ret]}
 
@@ -278,9 +280,14 @@ def screen(eng, args):
 
 def query(eng, action, args):
     if action == "catalog":
+        wm = eng.l0
+        industries = (list(wm.industries) if wm is not None
+                      else sorted({m.spec.sector for m in eng.markets.values() if not m.is_us}))
         return {"strategies": dict(STRATEGY_NAMES), "defaults": {k: dict(v) for k, v in DEFAULT_STRATEGY_PARAMS.items()},
                 "actions": ["screener", "backtest", "portfolio_backtest", "pairs", "correlation", "rrg"],
-                "period": "1d", "max_symbols": 12, "session": eng.date}
+                "period": "1d", "max_symbols": 12, "session": eng.date, "industries": industries,
+                "benchmarks": [{"symbol": i["symbol"], "name": i["name"]} for i in eng.index_state
+                               if not R.is_us_symbol(i["symbol"])]}
     if action == "screener":
         return screen(eng, args)
     days = number(args, "lookback_days", 160 if action in ("backtest", "portfolio_backtest") else 80,

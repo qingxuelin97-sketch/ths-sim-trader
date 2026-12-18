@@ -99,7 +99,7 @@ const Row = memo(function Row({ r, idx, sel, widths, lefts, held }: {
 export function QuoteTable() {
   const {
     table, board, sort, desc, selIndex, account, watch,
-    setBoard, setSort, setSelIndex, openStock, openTrade, addWatch, removeWatch, setInfoTab,
+    setBoard, setSort, setSelIndex, openStock, openTrade, addWatch, removeWatch, setInfoTab, setSym, openWin,
   } = useSim()
   const ver = useSyncExternalStore(useCallback((cb) => table.subscribe(cb), [table]), () => table.version)
   const wrapRef = useRef<HTMLDivElement>(null)
@@ -195,6 +195,9 @@ export function QuoteTable() {
       { label: '卖出', key: 'F2', run: () => openTrade('sell', { symbol: r.symbol }) },
       { label: '', sep: true },
       inW ? { label: '删除自选股', key: 'Del', run: () => removeWatch(r.symbol) } : { label: '加入自选股', key: 'Ins', run: () => addWatch(r.symbol) },
+      { label: '', sep: true },
+      { label: '设置预警…', run: () => { setSym(r.symbol); openWin('alerts') } },
+      { label: '策略回测…', run: () => { setSym(r.symbol); openWin('research', 'backtest') } },
     ]
   }
 

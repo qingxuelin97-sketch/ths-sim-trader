@@ -234,9 +234,18 @@ python tools/calib_prints.py --minutes 15 --seed 24
 - **盘口雷达**（当前股票）：大单墙（某档 ≥ 十档中位数 4 倍、≥ 前五档中位数 3 倍且 ≥ 30 万元）、买一/卖一持续承接或出货（疑似冰山单）、30 分钟主动买卖差（CVD）与价格的背离、闪撤的大单墙、超大单，以及股东户数变化；综合给出「疑似压单吸筹 / 托单派发 / 洗盘挖坑 / 诱多」。
 - **主力跟庄猎手**（全市场）：按日 K 形态（箱体温和放量、挖坑收回、放量突破 20 日高点、高位放量长上影）、量比（开盘半小时后才计入）、龙虎榜游资和机构席位、完整模拟股票的盘口雷达打分排序；双击打开个股。旧版的同名竞技场 AI 会在第 4 步接回。
 
-## 第 4 步 · 研究、训练与提醒后端
+## 研究、K 线盲练和预警（智能菜单）
 
-新接口、字段与复核方法见 [研究与训练接口](docs/research.md)。可以查询全市场条件选股、六种日线策略、等额资金组合回测、配对价差、相关矩阵和相对轮动。K 线盲练使用隔离账户。行情提醒按身份保存，只写入模拟器内的记录。
+接口字段与复核方法见 [研究与训练接口](docs/research.md)。三个窗口都按同花顺白色界面做：
+
+- **研究（智能 → 条件选股 / 策略回测 / 组合回测 / 配对分析 / 相关矩阵 / 相对轮动）**
+  - 条件选股：全市场按范围、行业、排除 ST 和 8 项数值条件实时筛选，先筛选再分页，点表头排序，双击打开个股；可每 3 秒刷新。
+  - 策略回测：6 种日线策略，收盘出信号、下一交易日开盘成交，遵守 T+1、整手、单笔上限、费用和开盘封板；净值曲线标出买卖点，可切换成数据表。
+  - 组合回测：2–12 只股票期初等额分配；配对分析：价差标准分曲线和 ±2 参考线；相关矩阵：红色正相关、蓝色负相关；相对轮动：强度 × 动量四象限和尾迹。
+  - 研究只读：不下单、不改模拟时钟、不把股票拉进完整撮合。结果注明历史涨跌停按现在的板块规则判断，以及其中有几天是模拟器跑出来的行情。
+  - 报价表右键一只股票也可以「策略回测…」。
+- **K 线盲练（智能 → K线盲练）**：从沪深京全部 A 股随机抽一段真实日线（也可指定形态：黄金坑、突破回踩、主升浪、高位放量滞涨），隐藏名称和日期；按钮下单、下一根开盘成交；结束后揭晓股票和日期，并和满仓持有对比。练习账户和模拟盘互不影响，成绩按身份保存。
+- **预警（智能 → 预警，或报价表右键「设置预警…」）**：股价、涨跌幅、五档委比、涨跌停封板；可只提醒一次或按间隔重复提醒。触发时右下角弹出提示并记入触发记录，不发短信、不推送到外部；每个身份分开保存。
 
 ## 给模型或程序化交易用的 API
 
@@ -264,6 +273,10 @@ python tools/calib_prints.py --minutes 15 --seed 24
 | `GET /api/x/signals?symbol=` | 量化策略对当前股的信号分、阈值和不入场原因（只读） |
 | `GET/POST /api/x/career` | 董事会与考核：`action=status / pace / events / respond / rehire / read` |
 | `GET/POST /api/x/control` | 上市公司控制权：`action=status / propose / request_egm / self_convene / solicit / tender` |
+| `GET/POST /api/x/research` | 研究目录（策略、默认参数、行业、基准指数）；`action=screener / backtest / portfolio_backtest / pairs / correlation / rrg` |
+| `GET/POST /api/x/screener`、`backtest`、`portfolio_backtest`、`pairs`、`correlation`、`rrg` | 同上各项的直接路径（只读） |
+| `GET/POST /api/x/trainer` | K 线盲练：`action=status / history`（GET），`start / buy / sell / hold / finish`（POST） |
+| `GET/POST /api/x/alerts` | 预警：`action=list / history`（GET），`create / rearm / delete / clear_triggered`（POST） |
 | `GET/POST /api/x/{method}` | 第 2 步新增：`rulecard`（规则卡）、`profiles` / `role_switch`（身份账户）、`lhb`（龙虎榜）、`disclosures` / `stake` / `announcements`（权益披露、公告）、`orders_all`、`mainforce` / `sandbox`（主力沙盒、导演台、盘口战术）、`radar`（盘口雷达）、`hunter`（主力跟庄猎手）、`live`（实盘模式） |
 | `WS /ws` | 推送行情，发送 `{"sub": "sz000001"}` 订阅 |
 
@@ -304,7 +317,7 @@ python tools/calib_prints.py --minutes 15 --seed 24
    - 条件单和算法单；
    - 账户功能。
 4. **其余旧版功能全部接回（进行中）：**
-   - 本分支已接入研究、历史日线盲练与局内行情提醒的后端接口，独立于界面开发。
+   - 已接入：研究（选股、回测、组合回测、配对、相关矩阵、相对轮动）、K 线盲练、预警，都有界面入口。
    - 研究（回测、选股、配对、RRG…）、训练（K 线训练营、复盘）、AI 竞技场、大模型接口、提醒；
    - 美股、衍生品、ETF、做市的规则深化。
 

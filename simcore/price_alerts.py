@@ -59,7 +59,8 @@ def evaluate(eng, prof):
         r["active"] = not r["one_shot"]
         r["count"] += 1
         event = {"type": "market_alert", "id": r["id"], "date": eng.date, "time": R.clock_str(eng.t),
-                 "metric": r["metric"], "symbol": r["symbol"], "threshold": r["threshold"],
+                 "metric": r["metric"], "symbol": r["symbol"], "name": _name(eng, r["symbol"]),
+                 "threshold": r["threshold"],
                  "observed": round(obs, 6), "role": prof.role_id, "occurrence": r["count"]}
         prof.alert_history = ((prof.alert_history or []) + [event])[-200:]
         prof.events.append(event)
@@ -67,6 +68,22 @@ def evaluate(eng, prof):
 
 def public(r):
     return {k: v for k, v in r.items() if k not in ("inside", "check_at", "next_allowed")}
+
+
+def _name(eng, sym):
+    m = eng.markets.get(sym)
+    if m is not None:
+        return m.spec.name
+    wm = eng.l0
+    if wm is not None and sym in wm.index:
+        return wm.names[wm.index[sym]]
+    return sym
+
+
+def _shown(eng, r):
+    """Rule as listed: plus the stock name and the value the rule is watching now."""
+    now = _observe(eng, r["symbol"], r["metric"])
+    return dict(public(r), name=_name(eng, r["symbol"]), current=None if now is None else round(now, 4))
 
 
 def _check_depth(eng, rules, sym):
@@ -82,7 +99,7 @@ def query(eng, args):
     action = str(args.get("action", "list")).lower()
     rules = prof.alert_rules or {}
     if action in ("list", "status"):
-        return {"role": prof.role_id, "metrics": list(RANGES), "rules": [public(r) for r in rules.values()]}
+        return {"role": prof.role_id, "metrics": list(RANGES), "rules": [_shown(eng, r) for r in rules.values()]}
     if action == "history":
         return {"role": prof.role_id, "events": list(reversed(prof.alert_history or []))}
     if action == "create":
@@ -108,7 +125,7 @@ def query(eng, args):
                       "one_shot": once, "cooldown_sec": cooldown, "active": True,
                       "count": 0, "inside": False, "next_allowed": 0, "check_at": 0}
         prof.alert_rules = rules
-        return public(rules[key])
+        return _shown(eng, rules[key])
     if action == "clear_triggered":
         prof.alert_rules = {k: r for k, r in rules.items() if r["active"]}
         return {"cleared": len(rules) - len(prof.alert_rules)}
@@ -123,5 +140,5 @@ def query(eng, args):
         if r["metric"].startswith("OBI"):
             _check_depth(eng, rules, r["symbol"])
         r.update(active=True, inside=False, next_allowed=0, check_at=0)
-        return public(r)
+        return _shown(eng, r)
     raise ValueError("未知的提醒操作")

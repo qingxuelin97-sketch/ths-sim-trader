@@ -1,3 +1,4 @@
+import { alertCond, alertValue } from './alertDefs'
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { MutableRefObject, ReactNode } from 'react'
 import {
@@ -17,7 +18,7 @@ export type ChartMode = 'min' | 'min5' | Period
 /** 个股右侧底部单字标签：笔 价 资 筹 值 公 */
 export type InfoTab = 'bi' | 'jia' | 'zi' | 'chou' | 'zhi' | 'gong'
 export type TradeTab = 'buy' | 'sell' | 'cancel' | 'funds' | 'orders' | 'fills' | 'hist' | 'other'
-export type WinId = 'role' | 'deriv' | 'funding' | 'fund' | 'quant' | 'mm' | 'review' | 'portfolio' | 'shortline' | 'help' | 'lhb' | 'disclose' | 'live' | 'sandbox' | 'radar' | 'hunter' | 'algo' | 'board'
+export type WinId = 'role' | 'deriv' | 'funding' | 'fund' | 'quant' | 'mm' | 'review' | 'portfolio' | 'shortline' | 'help' | 'lhb' | 'disclose' | 'live' | 'sandbox' | 'radar' | 'hunter' | 'algo' | 'board' | 'research' | 'trainer' | 'alerts'
 export interface WinState { id: WinId; tab?: string; z: number; seq: number }
 
 export type MsgIcon = 'info' | 'warn' | 'error' | 'question'
@@ -264,6 +265,9 @@ export function SimProvider({ children }: { children: ReactNode }) {
       } else if (e.type === 'regulation') {
         toast('warn', `监管提示：${e.name} ${e.kind}`, `${e.detail}${e.measure ? `。措施：${e.measure}` : ''}`)
         refreshReg()
+      } else if (e.type === 'market_alert') {
+        toast('warn', `预警：${e.name ?? e.symbol} ${alertCond(e.metric, e.threshold)}`,
+          `${e.time} 触发，当前 ${alertValue(e.metric, e.observed)}${e.occurrence > 1 ? `（第 ${e.occurrence} 次）` : ''}`)
       }
     }
     if (hasFill) { refreshTrading(); refreshWorkbench() }

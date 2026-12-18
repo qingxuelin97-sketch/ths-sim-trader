@@ -25,10 +25,15 @@ def _start(eng, prof, args):
         raise ValueError("不支持的训练形态")
     seq = prof.exercise_seq + 1
     rng = random.Random(f"{eng.seed}/{prof.role_id}/{seq}")
-    candidates = ([_symbol(eng, args["symbol"])] if args.get("symbol")
-                  else [s for s in eng.markets if not R.is_us_symbol(s)])
+    if args.get("symbol"):
+        candidates = [_symbol(eng, args["symbol"])]
+    else:
+        # Draw from the whole A-share market, not only the few stocks in full simulation,
+        # so the price level of a familiar stock does not give the chart away.
+        pool = eng.l0.syms if eng.l0 is not None else list(eng.markets)
+        candidates = sorted(s for s in pool if not R.is_us_symbol(s))
     rng.shuffle(candidates)
-    for sym in candidates:
+    for sym in candidates[:60]:     # each try reads one cached file (or one shard in the browser)
         try:
             rows = _history(eng, sym, eng.date)
         except ValueError:
@@ -83,6 +88,7 @@ def _view(ex):
     candles = []
     for i, row in enumerate(ex["rows"][:ex["index"]+1]):
         candle = {k: row[k] for k in ("open", "high", "low", "close", "volume")}
+        candle["amount"] = round(float(row.get("amount") or 0.0), 2)
         candle["number"] = i+1
         if ex["finished"]:
             candle["date"] = row["date"]

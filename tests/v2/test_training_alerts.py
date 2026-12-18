@@ -143,3 +143,21 @@ def test_mutations_require_post_and_matching_identity():
         assert r.status_code == 200
         assert len(client.get("/api/x/alerts").json()["rules"]) == 1
         json.dumps(client.get("/api/x/alerts").json(),allow_nan=False)
+
+
+def test_trainer_draws_from_whole_market_and_ui_fields():
+    e = opened(whole=True)
+    seen = set()
+    for _ in range(3):
+        t = trainer(e, "start", steps=5, context=25)
+        assert len(t["bars"]) == 25 and all(b["amount"] >= 0 for b in t["bars"])
+        done = trainer(e, "finish", session_id=t["session_id"])
+        assert done["symbol"] in e.l0.index
+        seen.add(done["symbol"])
+    assert seen - set(e.markets)           # not limited to the stocks in full simulation
+    cat = api.call(e, "research", {})
+    assert cat["industries"] and cat["benchmarks"]
+    assert not any(b["symbol"].startswith("us") for b in cat["benchmarks"])
+    r = alerts(e, "create", symbol=A, metric="PRICE_GTE", threshold=1e6)
+    assert r["name"] and r["current"] is not None
+    assert alerts(e, "list")["rules"][0]["name"] == r["name"]
