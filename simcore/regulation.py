@@ -184,6 +184,20 @@ class Regulator:
         n = sum(1 for d in days if d > d0)
         return min(3, n - 1) if n > 0 else -1
 
+    def note_attention(self, owner: str, kind: str, detail: str, basis: str = "") -> dict:
+        """A measure against the investor that is not about one stock's trading (e.g. an exchange
+        inquiry left unanswered).  It counts like any other measure when the level is worked out."""
+        pk = person_of(owner)
+        self.ledger.setdefault(pk, []).append(self.eng.day_index)
+        level = self.level_of(pk)
+        case = {"id": len(self.cases) + 1, "day": self.eng.day_index, "date": self.eng.date,
+                "time": R.clock_str(self.eng.t), "owner": pk, "owner_cls": pk[:1], "account": owner,
+                "role": OWNER_ROLE.get(owner), "symbol": "", "name": "—", "kind": kind, "detail": detail,
+                "basis": basis, "level": level, "measure": ev.MEASURES[level], "repeat": 1, "_t": self.eng.t}
+        self.cases.append(case)
+        self.eng.on_regulatory_case(case)
+        return case
+
     def sensitivity(self, owner: str, sym: Optional[str] = None) -> float:
         s = 0.8 if self.level_of(owner) >= 2 else 1.0
         if sym is not None:

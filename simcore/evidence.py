@@ -151,6 +151,28 @@ Sources (short keys used in comments):
                   最低权益要求，改为日内保证金标准，2026-06-04 生效（过渡期至 2027-10-20）。
   [HOT-PRESENCE]  游资集中在每日少数个股（龙虎榜：涨停、大涨、消息股），多数股票多数
                   交易日没有游资；进出概率为 ASSUMPTION（见 (e) 节）。
+  [TICK-CACHE]    data/market_cache/vol_profile_*.json：42 只股票的腾讯实盘分笔样本（每分钟成交
+                  快照数、单笔手数分布、五档金额、价差）；Level-1 行情为 3 秒快照，最活跃的股票
+                  每分钟约 20 笔。tools/calib_flow.py 按同一网格对照。
+  [CO-LAW-2023]   《中华人民共和国公司法》（2023 年 12 月 29 日修订，2024-07-01 施行）第一百一十三条：
+                  单独或合计持股 10% 以上的股东请求时，两个月内召开临时股东会；第一百一十四条：
+                  董事会、监事会收到请求之日起 10 日内决定并书面答复，都不召集的，连续 90 日以上
+                  持股 10% 以上的股东可自行召集和主持；第一百一十五条：股东会 20 日前、临时股东会
+                  15 日前通知，持股 1% 以上的股东可在会议召开 10 日前提出临时提案；第一百一十六条：
+                  决议经出席股东所持表决权过半数通过，修改章程、增减资本、合并分立解散等三分之二
+                  以上；第一百一十七条：累积投票制定义。（国务院网站全文核对）
+  [SEC-LAW-2019B] 《证券法》（2019 修订）第六十三条第四款：违反第一、二款买入的，在买入后的三十六
+                  个月内，对超过规定比例部分的股份不得行使表决权；第七十五条：收购人持有的被收购
+                  公司股票，在收购行为完成后的十八个月内不得转让；第九十条：董事会、独立董事、持
+                  有 1% 以上有表决权股份的股东、投资者保护机构可以公开征集股东权利，禁止有偿征集。
+                  （国家税务总局法规库全文核对）
+  [ACQ-2006]      《上市公司收购管理办法》第二十四条（达 30% 后继续增持应采取要约方式）、第二十五条
+                  （预定收购比例不低于 5%）、第三十五条（要约价不低于提示性公告日前 6 个月内收购人
+                  取得该股票的最高价）、第三十七条（期限 30–60 日）、第八十四条（控制权情形）。
+                  按 2006 年文本核对；转让限制按证券法第七十五条的 18 个月。
+  [CG-2025]       《上市公司治理准则》（证监会公告〔2025〕18号，2026-01-01 施行）第十七条：单一股东
+                  及其一致行动人拥有权益比例 30% 及以上的公司选举两名以上非独立董事，或选举两名
+                  以上独立董事的，应当采用累积投票制。
 """
 from __future__ import annotations
 
@@ -302,6 +324,40 @@ def _print_rates():
 
 
 PRINTS_PER_MIN, DEFAULT_PRINTS_PER_MIN = _print_rates()
+
+# A-share Level-1 quotes are 3-second snapshots: a print is one snapshot with volume, so the cached
+# Tencent tick samples top out at ≈20 prints a minute for the busiest stocks [TICK-CACHE].
+PRINT_INTERVAL_SEC = 3.0
+# ln(prints per minute) = a + b·ln(20-day turnover, CNY) + c·[ST], least squares on the 42 cached samples
+# (residual sd 0.28); used for stocks without a sample.  ST names trade far less often at equal turnover.
+PRINT_FIT = (-0.784, 0.169, -0.937)
+# Activity of the order-book model before per-stock pacing: ln(fills arrival per 3-second window) =
+# a + b·ln(turnover), fitted on 19 sampled stocks (residual sd 0.34).  Retail sends ≈75% of the
+# aggressive orders in the model, so pacing retail alone moves the total by 0.75·k + 0.25.
+SIM_ACTIVITY_FIT = (-7.078, 0.349)
+RETAIL_AGGRESSOR_SHARE = 0.75
+
+
+def target_prints_per_min(sym: str, adv_cny: float, st: bool) -> float:
+    """Real prints per minute for `sym`: its cached tick sample, else the turnover/ST fit."""
+    import math
+    rate = PRINTS_PER_MIN.get(sym)
+    if rate is None:
+        a, b, c = PRINT_FIT
+        rate = math.exp(a + b * math.log(max(1e5, adv_cny)) + (c if st else 0.0))
+    return max(0.2, min(60.0 / PRINT_INTERVAL_SEC, rate))
+
+
+def retail_split(sym: str, adv_cny: float, st: bool) -> float:
+    """How many retail orders (each 1/k the usual size, same turnover) the stock needs so that the share
+    of 3-second snapshots with a trade matches the real tape.  Clamped to 0.5–4."""
+    import math
+    f = min(0.97, max(0.01, target_prints_per_min(sym, adv_cny, st) * PRINT_INTERVAL_SEC / 60.0))
+    lam_target = -math.log(1.0 - f)
+    a, b = SIM_ACTIVITY_FIT
+    lam_model = math.exp(a + b * math.log(max(1e5, adv_cny)))
+    share = RETAIL_AGGRESSOR_SHARE
+    return max(0.5, min(4.0, (lam_target / lam_model - (1.0 - share)) / share))
 
 _pooled = REAL_TARGETS.get("intraday_pooled", {})
 INTRADAY_VOL_SHARE = _pooled.get("vol_share") or _VOL_SHARE_FALLBACK

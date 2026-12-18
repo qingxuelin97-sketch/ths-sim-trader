@@ -35,6 +35,7 @@ def run_stock(args: tuple[str, int, int]) -> dict:
     from simcore.engine import SimEngine
     t0 = time.time()
     eng = SimEngine(state_file=None, load_state=False, symbols=[sym], seed=seed)
+    eng.game_events = False          # calibration measures the market, not game events
     m = eng.markets[sym]
     out = []
     shares = []

@@ -17,7 +17,7 @@ export type ChartMode = 'min' | 'min5' | Period
 /** 个股右侧底部单字标签：笔 价 资 筹 值 公 */
 export type InfoTab = 'bi' | 'jia' | 'zi' | 'chou' | 'zhi' | 'gong'
 export type TradeTab = 'buy' | 'sell' | 'cancel' | 'funds' | 'orders' | 'fills' | 'hist' | 'other'
-export type WinId = 'role' | 'deriv' | 'funding' | 'fund' | 'quant' | 'mm' | 'review' | 'portfolio' | 'shortline' | 'help' | 'lhb' | 'disclose' | 'live' | 'sandbox' | 'radar' | 'hunter' | 'algo'
+export type WinId = 'role' | 'deriv' | 'funding' | 'fund' | 'quant' | 'mm' | 'review' | 'portfolio' | 'shortline' | 'help' | 'lhb' | 'disclose' | 'live' | 'sandbox' | 'radar' | 'hunter' | 'algo' | 'board'
 export interface WinState { id: WinId; tab?: string; z: number; seq: number }
 
 export type MsgIcon = 'info' | 'warn' | 'error' | 'question'

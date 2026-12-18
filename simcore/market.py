@@ -117,7 +117,9 @@ class StockMarket:
         # Raw aggressors drive signals. Published A-share prints combine fills
         # within one feed interval, never crossing an auction or lunch break.
         self.prints: deque = deque(maxlen=6000)
-        self.print_rate = ev.PRINTS_PER_MIN.get(self.sym, ev.DEFAULT_PRINTS_PER_MIN)
+        # real prints per minute of this stock (cached tape sample, else the turnover/ST fit)
+        self.print_rate = ev.PRINTS_PER_MIN.get(self.sym) or ev.target_prints_per_min(
+            self.sym, self.spec.adv_shares * self.prev_close / 100.0 * self.fx_rate, self.spec.board == "ST")
         self.price_volume: dict[int, list[int]] = {}
         self.bars: list[Optional[dict]] = [None] * 241
         self.class_vol = {c: 0 for c in CLASSES}
@@ -764,8 +766,9 @@ class StockMarket:
         if not fill.aggressor:
             slot = -1 if self.t < R.T_0930 else -2
         else:
+            # one print per Level-1 snapshot (3 s) with volume, as on the real feed
             start = R.T_0930 if self.t < R.T_1300 else R.T_1300
-            slot = start + int((self.t - start) * self.print_rate / 60)
+            slot = start + int((self.t - start) / ev.PRINT_INTERVAL_SEC)
         if not self.prints or self.prints[-1][0] != slot:
             self.prints.append([slot, self.t, fill.price, 0, 0, 0])
         row = self.prints[-1]

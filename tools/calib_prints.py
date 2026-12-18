@@ -21,6 +21,7 @@ def measure(minutes: int, seed: int) -> list[tuple[str, float, float, float]]:
     if not symbols:
         raise ValueError("No matching vol_profile samples under data/market_cache")
     e = SimEngine(seed=seed, state_file=None, whole_market=False, symbols=symbols)
+    e.game_events = False            # calibration measures the market, not game events
     e.jump_to_open(0)
     start = {sym: m.n_trades for sym, m in e.markets.items()}
     e.run_until(R.T_0930 + minutes * 60)

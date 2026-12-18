@@ -72,6 +72,9 @@ export function MenuBar() {
       { label: '权益披露 / 举牌 / 公告', run: win('disclose') },
       { label: '账户总览', run: win('portfolio') },
       { label: '监管档案', run: win('review', 'debrief') },
+      SEP,
+      { label: '董事会与考核…', run: win('board') },
+      { label: '上市公司控制权（股东会）…', run: win('board', 'control') },
     ]],
     ['报价', [
       { label: '自选股', key: 'F6', checked: page === 'list' && s.board === 'watch', run: board('watch') },
@@ -201,6 +204,15 @@ export function MenuBar() {
         <b className="num">{equity === null ? '--' : fmt.cash(equity)}</b>
         <span className={`num ${pnl > 0 ? 'up' : pnl < 0 ? 'down' : ''}`}>{account ? `${pnl >= 0 ? '+' : ''}${fmt.cash(pnl)}` : ''}</span>
       </button>
+      {status?.career && (
+        <button className={`mb-career ${status.career.status === 'dismissed' ? 'bad' : ''}`} onClick={() => openWin('board')}
+          title="董事会与考核：考核结果、季度目标、成就与称号、事件">
+          <span className="mb-k">{status.career.status === 'dismissed' ? '已解聘' : status.career.title}</span>
+          {status.career.unread + status.career.open_events > 0 && (
+            <span className="mb-badge num">{status.career.unread + status.career.open_events}</span>
+          )}
+        </button>
+      )}
       <div className="mb-clock num" title={status?.session_regime_cn ?? ''}>
         <span>{status?.date ?? '----'}</span>
         <span>{status ? weekShort(status.date) : ''}</span>

@@ -78,6 +78,7 @@ export interface Status {
   session_regime?: string; session_regime_cn?: string; watch_rate?: number
   speed: number; paused: boolean; auto_next_day: boolean; usd_cny?: number; indices: IndexRow[]
   fast_forward?: { target: string; then: string | null; paused_stocks: number } | null
+  career?: { title: string; status: string; unread: number; open_events: number } | null
 }
 
 export interface Position {

@@ -99,6 +99,8 @@ class EngineView:
 class Profile:
     """One role account with its own desks."""
 
+    career = None        # CareerSystem; class default also covers older checkpoints
+
     def __init__(self, eng: "SimEngine", role_id: str, tier: int, capital: float) -> None:
         from .derivatives import DerivativesDesk
         from .funding import FundingPressureSystem
@@ -127,6 +129,14 @@ class Profile:
         self.prog_reported = False          # 程序化交易报告（量化身份启动策略前须报告）
         from .algos import AlgoBook
         self.algos = AlgoBook(eng, self)     # 条件单与算法单（每个身份账户各一本）
+        from .career import CareerSystem
+        self.career = CareerSystem(eng, self)  # 机构考核、季度目标、成就称号、随机事件
+
+    def get_career(self) -> "CareerSystem":
+        if self.career is None:
+            from .career import CareerSystem
+            self.career = CareerSystem(self.eng, self)
+        return self.career
 
     # -- summary for the role switcher -------------------------------------------------
     def needs_quotes(self, symbol: str) -> bool:

@@ -77,6 +77,14 @@ class RetailPopulation(Agent):
     `g` (granularity) > 1 lets one simulated account stand for a small cohort in very
     high-turnover stocks, keeping the event rate bounded.
     """
+
+    # In the browser each account stands for `scale` real ones (same aggregate cash and shares), so its
+    # orders are sized like one real account's and a decided sale or buy goes in as several chunks.
+    scale = 1.0
+    # Orders per unit of turnover relative to the default (retail_split): k× as many, 1/k the size.
+    split = 1.0
+    _rest: Optional[dict] = None            # account -> [kind, shares or chunks left] for chunked decisions
+
     cls = "R"
     fees = RETAIL_FEES
 
@@ -360,6 +368,12 @@ class RetailPopulation(Agent):
                 if P * m.fx_rate * self.old[i] / self.debt[i] < MAINTENANCE_RATIO and rng.random() < 0.7:
                     self._schedule(m, R.T_0930 + rng.uniform(0, 600), i, "forced")
 
+    def _rep(self, board: str, s: int) -> int:
+        """Shares of the one real account a (browser) account stands for."""
+        if self.scale <= 1.0 or s <= 0:
+            return s
+        return min(s, max(lot_of(board), round_lots(board, s / self.scale)))
+
     def _schedule(self, m: "StockMarket", t: float, i: int, kind: str) -> None:
         heapq.heappush(self.react, (t, self._seq, i, kind))
         self._seq += 1
@@ -409,6 +423,12 @@ class RetailPopulation(Agent):
                 self._morning_buy(m, i)
                 continue
             s = self.old[i] - self.frz[i]
+            left = None
+            if kind == "cont":                     # next chunk of a decided sale (browser accounts)
+                rest = (self._rest or {}).pop(i, None)
+                if not rest or s <= 0:
+                    continue
+                kind, left = rest[0], int(rest[1])
             if s <= 0:
                 continue
             bid, ask = m.book.best_bid(), m.book.best_ask()
@@ -444,7 +464,14 @@ class RetailPopulation(Agent):
                 else:
                     px = (ask if ask is not None else m.last_or_prev()) + (rng.randrange(0, 3) if rng.random() < 0.4 else 0)
                 q = s if (self.typ[i] in (T_SCALP, T_AMBUSH) or rng.random() < 0.4) else max(lot, round_lots(board, s * 0.5))
-            q = min(q, s)
+            q = min(q, s) if left is None else min(left, s)
+            chunk = min(q, self._rep(board, s)) if self.scale > 1.0 else q
+            if self.scale > 1.0 and q - chunk >= lot:
+                if self._rest is None:
+                    self._rest = {}
+                self._rest[i] = [kind, q - chunk]
+                self._schedule(m, m.t + rng.expovariate(1.0 / 120.0), i, "cont")
+            q = chunk
             if q < lot and q != s:
                 continue
             px = clip_price(m, SELL, px)
@@ -465,7 +492,15 @@ class RetailPopulation(Agent):
         px = ask if rng.random() < 0.6 else max(bid or ask - 1, ask - 1)
         free = self.cash[i] - self.fcash[i] - 6.0
         p_cny = px / 100.0 * m.fx_rate
-        q = round_lots(board, free * rng.uniform(0.3, 0.8) / max(0.01, p_cny))
+        q = round_lots(board, free / self.scale * rng.uniform(0.3, 0.8) / max(0.01, p_cny))
+        if self.scale > 1.0:
+            if self._rest is None:
+                self._rest = {}
+            n_left = self._rest.pop(-1 - i, None)
+            n_left = int(round(self.scale)) - 1 if n_left is None else n_left
+            if n_left > 0:
+                self._rest[-1 - i] = n_left - 1
+                self._schedule(m, m.t + rng.expovariate(1.0 / SHORT_EXIT_MEAN_SEC), i, "mbuy")
         if q <= 0:
             return
         px = clip_price(m, BUY, px)
@@ -485,7 +520,7 @@ class RetailPopulation(Agent):
         pool = self._by_type[T_DIP]
         if not pool:
             return
-        k = poisson(rng, 0.06 * len(pool))
+        k = poisson(rng, 0.06 * len(pool) * self.scale * self.split)
         for _ in range(k):
             i = pool[rng.randrange(len(pool))]
             free = self.cash[i] - self.fcash[i] - 6.0
@@ -783,7 +818,7 @@ class RetailPopulation(Agent):
             if self.large[i]:
                 amt *= 3.0
             free = self.cash[i] - self.fcash[i] - 6.0
-            amt = min(amt, free * (0.3 + 0.7 * rng.random()))
+            amt = min(amt, free / self.scale * (0.3 + 0.7 * rng.random()))
             q = round_lots(board, amt / max(0.01, p_cny))
             if q <= 0:
                 q = lot if free >= lot * p_cny * 1.001 else 0
@@ -792,7 +827,7 @@ class RetailPopulation(Agent):
             if kind == "T":
                 if self.old[i] <= 0:
                     return
-                q = min(q, max(lot, round_lots(board, self.old[i] * 0.5)))
+                q = min(q, max(lot, round_lots(board, self.old[i] / self.scale * 0.5)))
         else:
             if m.sealed_up() and rng.random() < self._seal_hold_prob(m):
                 return                          # 封单坚决：持有人等明天溢价
@@ -800,11 +835,12 @@ class RetailPopulation(Agent):
             if i < 0:
                 return
             s = self.old[i] - self.frz[i]
+            s_one = self._rep(board, s)
             if kind == "T":
-                q = round_lots(board, s * (0.15 + 0.25 * rng.random()))
+                q = round_lots(board, s_one * (0.15 + 0.25 * rng.random()))
             else:
                 val = rng.lognormvariate(math.log(self.mean_amt / 1.38), 0.8) * (3.0 if self.large[i] else 1.0)
-                q = s if (s * p_cny <= val or rng.random() < 0.08) else round_lots(board, val / max(0.01, p_cny))
+                q = s_one if (s_one * p_cny <= val or rng.random() < 0.08) else round_lots(board, val / max(0.01, p_cny))
             q = min(q, s)
             if q <= 0:
                 q = s if s < lot else 0
@@ -933,8 +969,8 @@ class RetailPopulation(Agent):
             board = m.spec.board
             if st == 1:
                 px = clip_price(m, BUY, m.book.best_bid() or m.mid_c())
-                q = round_lots(board, min((self.cash[i] - self.fcash[i] - 6.0) / (px / 100.0),
-                                          self.old[i] * 0.6 + 100))
+                q = round_lots(board, min((self.cash[i] - self.fcash[i] - 6.0) / self.scale / (px / 100.0),
+                                          self.old[i] / self.scale * 0.6 + 100))
                 side = BUY
             else:
                 px = clip_price(m, SELL, m.book.best_ask() or m.mid_c())

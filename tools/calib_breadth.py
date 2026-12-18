@@ -109,6 +109,7 @@ def real_days(pages_ref: str | None = None) -> list[dict]:
 def sim_days(days: int, seed: int) -> list[dict]:
     from simcore.engine import SimEngine
     eng = SimEngine(seed=seed, load_state=False, state_file=None, symbols=["sz000001"], whole_market=True)
+    eng.game_events = False          # calibration measures the market, not game events
     # whole-market layer only: drop the one full order book
     eng.markets.clear()
     eng.user_agents.clear()

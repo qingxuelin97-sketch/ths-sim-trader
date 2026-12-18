@@ -12,6 +12,7 @@ import { LhbWin } from '../windows/LhbWin'
 import { LiveWin } from '../windows/LiveWin'
 import { HunterWin, RadarWin } from '../windows/RadarWin'
 import { AlgoWin } from '../windows/AlgoWin'
+import { BoardWin } from '../windows/BoardWin'
 import { RoleCenter } from '../windows/RoleCenter'
 import { SandboxWin } from '../windows/SandboxWin'
 import { ShortLine } from '../windows/ShortLine'
@@ -34,6 +35,7 @@ const DEFS: Record<WinId, WinDef> = {
   live: { title: '实盘交易（真实五档 · 纸面成交）', w: 1060, h: 640, render: () => <LiveWin /> },
   sandbox: { title: '主力沙盒（上帝视角）', w: 1000, h: 640, render: () => <SandboxWin /> },
   algo: { title: '条件单与算法单', w: 1180, h: 720, render: () => <AlgoWin /> },
+  board: { title: '董事会与考核', w: 1180, h: 780, render: (t) => <BoardWin tab={t} /> },
   radar: { title: '盘口雷达（公开盘口推断主力手法）', w: 1080, h: 640, render: () => <RadarWin /> },
   hunter: { title: '主力跟庄猎手（全市场公开信息扫描）', w: 1180, h: 680, render: () => <HunterWin /> },
 }

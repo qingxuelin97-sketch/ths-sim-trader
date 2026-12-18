@@ -82,11 +82,12 @@ input, select { outline: none; }
 .mb-key { color: #888; padding-left: 28px; font-family: var(--num); }
 .mb-sep { height: 1px; background: #E2E2E2; margin: 3px 0 3px 26px; }
 .mb-fill { flex: 1; }
-.mb-role, .mb-asset {
+.mb-role, .mb-asset, .mb-career {
   display: flex; align-items: center; gap: 5px; margin: 2px 2px; padding: 0 8px;
   border: 1px solid #CFCFCF; background: #fff; color: #222; height: 20px;
 }
-.mb-role:hover, .mb-asset:hover { border-color: #8DB2E8; background: #F2F7FF; }
+.mb-role:hover, .mb-asset:hover, .mb-career:hover { border-color: #8DB2E8; background: #F2F7FF; }
+.mb-career.bad .mb-k { color: #C41E1E; font-weight: 700; }
 .mb-role-dot { width: 8px; height: 8px; border-radius: 50%; }
 .mb-role-cap { color: #666; }
 .mb-badge { min-width: 14px; height: 14px; padding: 0 3px; background: #E4393C; color: #fff; font-size: 10px; line-height: 14px; text-align: center; border-radius: 7px; }

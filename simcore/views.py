@@ -28,11 +28,22 @@ def status(eng: SimEngine) -> dict[str, Any]:
         "fast_forward": None if getattr(eng, "ff_target", None) is None else {
             "target": R.clock_str(eng.ff_target), "then": eng.ff_then, "paused_stocks": len(eng._ff_released)},
         "usd_cny": R.USD_CNY_FX,
+        "career": _career_brief(eng),
         "indices": [{"symbol": i["symbol"], "name": i["name"], "last": round(i["last"], 2),
                      "prev_close": round(i["prev_close"], 2), "change": round(i["last"] - i["prev_close"], 2),
                      "pct": round((i["last"] / i["prev_close"] - 1) * 100, 2),
                      "market": "US" if R.is_us_symbol(i["symbol"]) else "CN"} for i in eng.index_state],
     }
+
+
+def _career_brief(eng: SimEngine) -> Optional[dict[str, Any]]:
+    """Title, status and unread notices of the active role's career (menu-bar badge)."""
+    try:
+        c = eng.prof.get_career()
+    except Exception:
+        return None
+    return {"title": c.title(), "status": c.status, "unread": len(c.inbox),
+            "open_events": sum(1 for e in c.events if e["status"] == "open")}
 
 
 def _vol_ratio(m: StockMarket) -> float:

@@ -56,6 +56,11 @@ def _next_weekday(d: _dt.date) -> _dt.date:
 
 
 class SimEngine:
+    # game layer (class defaults also cover checkpoints written before it existed)
+    control = None              # ControlBook: shareholder meetings and control contests
+    game_events = True          # random events, including the market-wide black swan (fiction)
+    _game_rng = None
+
     def __init__(self, seed: int = 20261217, user_cash: float = 1_000_000.0,
                  state_file: Optional[Path] = STATE_FILE, load_state: bool = True,
                  symbols: Optional[list[str]] = None, whole_market: bool = True,
@@ -245,8 +250,15 @@ class SimEngine:
         dist = CH.build(spec.history, spec.float_shares, spec.board, dividends=divs) if spec.history else None
         m.chips0 = dist
         retail = RetailPopulation("R", m, random.Random(rng.random()), n_r, g, sR * A, dist)
+        # Pace retail orders to the stock's real tape: same turnover in k× as many orders of 1/k the size,
+        # so the share of 3-second snapshots with a trade matches the cached sample or the turnover fit.
+        k = ev.retail_split(spec.symbol, A, spec.board == "ST")
+        retail.mean_amt /= k
+        retail.base_rate *= k
+        retail.split = k
         if n_orig > n_r:
             scale = n_orig / n_r
+            retail.scale = scale          # each browser account stands for `scale` real ones
             for i in range(n_r):
                 retail.cash[i] *= scale
                 retail.debt[i] *= scale
@@ -359,6 +371,16 @@ class SimEngine:
         self.market_z = phi * self.market_z + math.sqrt(1.0 - phi * phi) * self.regime_shock
         self.v_market = math.exp(sd * self.market_z - sd * sd)
         overnight = self.rng.gauss(0.0, self.gap_frac_market * self.sigma_market * self.v_market)
+        if not first:
+            from .career import FICTION, market_black_swan
+            swan = market_black_swan(self)
+            if swan is not None:
+                overnight += swan
+                for p_ in self.profiles.values():
+                    c_ = p_.get_career()
+                    c_.stats["swan_quarter"] = True
+                    c_._event("swan", "黑天鹅：突发利空冲击全市场",
+                              f"隔夜消息面突变（虚构），大盘低开约 {swan * 100:.1f}%。", level="error")
         self.M = overnight
         self.regulator.new_day()
         self.us_halt_until, self.us_halt_reason, self.mwcb_level = -1.0, "", 0
@@ -432,6 +454,8 @@ class SimEngine:
             prof.role.end_of_day(deriv_res, fund_res)
             prof.algos.end_of_day()
             prof.statement.sample(prof, close=True)
+            prof.get_career().end_of_day()
+        self.get_control().end_of_day()
         self.save()
         self.emit({"type": "close", "day": self.day_index, "date": self.date})
 
@@ -914,6 +938,9 @@ class SimEngine:
             if rec.get("strategy"):
                 f["strategy"] = rec["strategy"]
             prof.quant_sys.on_execution(rec, qty, price * m.fx_rate / 100.0, fee)
+            prof.get_career().on_fill(rec, qty, price, m)
+            if not m.is_us:
+                self.get_control().on_fill(rec["symbol"], rec["side"], price * m.fx_rate / 100.0)
             prof.fills.append(f)
             if len(prof.fills) > 2000:
                 del prof.fills[:500]
@@ -953,6 +980,10 @@ class SimEngine:
         if price is not None and (not math.isfinite(price) or price <= 0):
             return {"ok": False, "err": "委托价必须是有效正数"}
         sd = BUY if side.upper() in ("BUY", "B", "买入") else SELL
+        why = prof.get_career().check_order(sym, side, int(qty), price) or \
+            self.get_control().check_order(prof, sym, side, int(qty))
+        if why:
+            return {"ok": False, "err": why}
         otype = (otype or "LIMIT").upper()
         pc = int(round(price * 100)) if (price is not None and otype == "LIMIT") else None
         ua = self.user_agents[sym]
@@ -971,7 +1002,7 @@ class SimEngine:
             sellable = acct.h(sym).sellable if sd == SELL else 0
             err = R.validate_qty(m.spec.board, m.spec.exchange, sd, int(qty), sellable, False)
             if err:
-                return {"ok": False, "err": err}
+                return {"ok": False, "err": self._t1_err(prof, sym, int(qty), err) if sd == SELL else err}
             err = self.regulator.pre_trade(m, prof.owner, "U", sd, int(qty))
             if err:
                 return {"ok": False, "err": err}
@@ -989,7 +1020,7 @@ class SimEngine:
                     if sy == sym and s_.upper() not in ("BUY", "B", "买入")
                 )
                 if int(qty) + queued_sh > sellable:
-                    return {"ok": False, "err": "可卖数量不足"}
+                    return {"ok": False, "err": self._t1_err(prof, sym, int(qty), "可卖数量不足")}
             self._tmp_oid -= 1
             rec["oid"] = self._tmp_oid
             rec["status"] = "暂存"
@@ -1004,7 +1035,8 @@ class SimEngine:
         o = r.get("order")
         if not r.get("ok") or o is None:
             prof.orders.pop(oid_peek, None)
-            return {"ok": False, "err": r.get("err", r.get("msg", "委托失败"))}
+            err = r.get("err", r.get("msg", "委托失败"))
+            return {"ok": False, "err": self._t1_err(prof, sym, int(qty), err) if sd == SELL else err}
         if o.oid != oid_peek:
             prof.orders.pop(oid_peek, None)
             rec["oid"] = o.oid
@@ -1016,6 +1048,23 @@ class SimEngine:
         if o in m.cage_pending:
             rec["status"] = "暂存"
         return {"ok": True, "order": rec}
+
+    def _t1_err(self, prof: Profile, sym: str, qty: int, err: str) -> str:
+        """Name T+1 when shares bought today are what keeps a sale from going in."""
+        h = prof.account.holdings.get(sym)
+        m = self.markets.get(sym)
+        if h is None or h.new <= 0 or qty <= h.sellable or (m is not None and m.is_us):
+            return err
+        prof.get_career().on_reject("T+1")
+        if "T+1" in err or "次日" in err:
+            return err
+        return f"{err}：今日买入的 {h.new} 股按 T+1 下一交易日才能卖出，当前可卖 {h.sellable} 股"
+
+    def get_control(self) -> "ControlBook":
+        if self.control is None:
+            from .control import ControlBook
+            self.control = ControlBook(self)
+        return self.control
 
     def cancel_order(self, oid: int, role: Optional[str] = None) -> dict:
         prof = self.profiles.get(role) if role else self.prof
@@ -1190,6 +1239,8 @@ class SimEngine:
         if old is not None:
             self._close_profile(old)
         prof = Profile(self, role_id, ti, cap)
+        if old is not None:
+            prof.get_career().inherit(old.get_career())
         self.profiles[role_id] = prof
         self.active_role = role_id
         prof.role.open_account(quick_deploy=quick_deploy)

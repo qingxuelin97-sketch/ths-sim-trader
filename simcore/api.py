@@ -72,6 +72,62 @@ def call(eng: "SimEngine", method: str, a: dict[str, Any]) -> Any:
     if method == "desk_list":
         from .execution import desk_list
         return desk_list(eng, a.get("board", "watch"), int(a.get("offset", 0)))
+    if method == "career":
+        # 董事会与考核：机构考核、季度目标、成就称号、随机事件（每个身份账户各一套）
+        prof = eng.profiles.get(a["role"]) if a.get("role") else eng.prof
+        if prof is None:
+            raise ValueError("该身份尚未开户")
+        c = prof.get_career()
+        act = a.get("action", "status")
+        if act == "pace":
+            r = c.set_pace(str(a.get("pace", "")))
+            if not r.get("ok"):
+                raise ValueError(r["err"])
+        elif act == "events":
+            c.events_on = str(a.get("on", "1")).lower() not in ("0", "false", "off")
+        elif act == "respond":
+            r = c.respond(str(a.get("id", "")), str(a.get("choice", "")))
+            if not r.get("ok"):
+                raise ValueError(r["err"])
+        elif act == "rehire":
+            if c.status != "dismissed":
+                raise ValueError("你仍在任，无需重新入职")
+            r = eng.select_role(prof.role_id, tier=0, reset=True)
+            if not r.get("ok"):
+                raise ValueError(r.get("err", "重新入职失败"))
+            c = eng.profiles[prof.role_id].get_career()
+        elif act == "read":
+            c.inbox = []
+        elif act != "status":
+            raise ValueError(f"未知操作 {act}")
+        return c.snapshot()
+    if method == "control":
+        # 上市公司控制权：临时提案、请求/自行召集临时股东会、征集投票权、要约收购
+        book = eng.get_control()
+        act = a.get("action", "status")
+        sym = _sym(eng, a.get("symbol"), promote=False) if a.get("symbol") else None
+        if act == "status":
+            if sym:
+                book.company(sym)
+            return book.snapshot(sym)
+        if not sym:
+            raise ValueError("请指定股票")
+        seats = int(a.get("seats", 3) or 3)
+        if act == "propose":
+            r = book.propose(sym, str(a.get("meeting", "")), seats)
+        elif act == "request_egm":
+            r = book.request_egm(sym, seats)
+        elif act == "self_convene":
+            r = book.self_convene(sym, seats)
+        elif act == "solicit":
+            r = book.solicit(sym, str(a.get("meeting", "")))
+        elif act == "tender":
+            r = book.tender(sym, float(a.get("pct", 0.05)), float(a.get("price", 0)))
+        else:
+            raise ValueError(f"未知操作 {act}")
+        if not r.get("ok"):
+            raise ValueError(r["err"])
+        return book.snapshot(sym)
     if method == "rulecard":
         from . import rulecards as RC
         return RC.build(eng, a.get("role") or None, _sym(eng, a.get("symbol")))
