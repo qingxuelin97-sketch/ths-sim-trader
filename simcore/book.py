@@ -162,7 +162,8 @@ class LimitOrderBook:
         return out
 
     # -- continuous matching ---------------------------------------------------
-    def available_to(self, side: int, limit: Optional[int], max_levels: Optional[int] = None) -> int:
+    def available_to(self, side: int, limit: Optional[int], max_levels: Optional[int] = None,
+                     exclude_owner: Optional[str] = None) -> int:
         """Opposite-side quantity an incoming order of `side` could take up to `limit`."""
         opp = -side
         prices = self.px[opp]
@@ -174,6 +175,8 @@ class LimitOrderBook:
             if limit is not None and ((side == BUY and p > limit) or (side == SELL and p < limit)):
                 break
             tot += self.totals[opp][p]
+            if exclude_owner is not None:
+                tot -= sum(o.rem for o in self.levels[opp][p] if o.owner == exclude_owner)
         return tot
 
     def match(self, o: Order, limit: Optional[int], ts: float, max_levels: Optional[int] = None,

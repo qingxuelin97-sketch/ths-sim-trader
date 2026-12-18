@@ -39,7 +39,7 @@ const BASE_W = COLS.reduce((s, c) => s + c.w, 0)
 
 const BOARDS: Board[] = ['watch', 'all', 'sh', 'sz', 'cyb', 'kcb', 'bj', 'st', 'hold', 'us']
 
-export const rowHeight = () => (window.innerHeight >= 1000 ? 24 : 22)
+export const rowHeight = () => document.documentElement.dataset.layout === 'terminal' ? 32 : (window.innerHeight >= 1000 ? 24 : 22)
 
 function cell(r: MarketRow, k: ColKey, idx: number): [string, string] {
   const pc = r.prev_close

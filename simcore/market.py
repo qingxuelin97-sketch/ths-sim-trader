@@ -589,7 +589,7 @@ class StockMarket:
             self._finish(o, "rejected")
             return {"ok": False, "err": f"超出有效申报价格范围（价格笼子 {cage_lo / 100:.2f}-{min(cage_hi, self.up) / 100:.2f}）"}
 
-        if otype == "FOK" and self.book.available_to(side, lim) < qty:
+        if otype == "FOK" and self.book.available_to(side, lim, exclude_owner=owner) < qty:
             self._finish(o, "cancelled")
             return {"ok": True, "order": o, "fills": [], "msg": "全额成交或撤销：对手方数量不足，已撤销"}
 

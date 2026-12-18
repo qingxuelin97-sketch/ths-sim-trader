@@ -7,11 +7,15 @@ import { MsgIconSvg } from './Icons'
 export function MsgBoxHost() {
   const { msg } = useSim()
   const okRef = useRef<HTMLButtonElement>(null)
+  const cancelRef = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
     if (!msg) return
     const onKey = (e: KeyboardEvent) => {
       const k = e.key
+      if (k === 'Enter' && (document.activeElement === cancelRef.current || (document.activeElement as HTMLElement)?.classList.contains('win-x'))) {
+        e.preventDefault(); e.stopPropagation(); msg.resolve(false); return
+      }
       if (k === 'Enter' || (msg.kind === 'confirm' && (k === 'y' || k === 'Y'))) {
         e.preventDefault(); e.stopPropagation(); msg.resolve(true)
       } else if (k === 'Escape' || (msg.kind === 'confirm' && (k === 'n' || k === 'N'))) {
@@ -44,7 +48,7 @@ export function MsgBoxHost() {
           {msg.kind === 'confirm' ? (
             <>
               <button ref={okRef} className="btn btn-def" onClick={() => msg.resolve(true)}>{msg.yes ?? '是(Y)'}</button>
-              <button className="btn" onClick={() => msg.resolve(false)}>{msg.no ?? '否(N)'}</button>
+              <button ref={cancelRef} className="btn" onClick={() => msg.resolve(false)}>{msg.no ?? '否(N)'}</button>
             </>
           ) : (
             <button ref={okRef} className="btn btn-def" onClick={() => msg.resolve(true)}>确定</button>

@@ -86,15 +86,15 @@ export function IntradayChart({ days, hi, lo, title, overlay, keys, digits = 2 }
     for (let k = 0; k <= 8; k++) {
       const yy = TOP + 2 + (k / 8) * (ph - 4)
       if (k === 4) hline(ctx, x0, x1, yy, '#9A9A9A', [4, 3])
-      else if (k !== 0 && k !== 8) hline(ctx, x0, x1, yy, '#DADADA', [1, 2])
+      else if (k !== 0 && k !== 8) hline(ctx, x0, x1, yy, C.grid, [1, 2])
     }
     if (N === 1) {
-      for (const i of [30, 60, 90, 150, 180, 210]) vline(ctx, xs(0, i), TOP, vy0 + vh, '#DADADA', [1, 2])
+      for (const i of [30, 60, 90, 150, 180, 210]) vline(ctx, xs(0, i), TOP, vy0 + vh, C.grid, [1, 2])
       vline(ctx, xs(0, 120), TOP, vy0 + vh, C.gridDark)
     } else {
-      for (let d = 1; d < N; d++) vline(ctx, (xs(d - 1, 240) + xs(d, 0)) / 2, TOP, vy0 + vh, '#B4B4B4', [3, 3])
+      for (let d = 1; d < N; d++) vline(ctx, (xs(d - 1, 240) + xs(d, 0)) / 2, TOP, vy0 + vh, C.gridDark, [3, 3])
     }
-    hline(ctx, x0, x1, vy0 + vh / 2, '#DADADA', [1, 2])
+    hline(ctx, x0, x1, vy0 + vh / 2, C.grid, [1, 2])
     // 外框
     ctx.strokeStyle = C.gridDark
     ctx.lineWidth = 1

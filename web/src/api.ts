@@ -225,7 +225,7 @@ export const api = {
   account: () => (staticMode ? rpc<Account>('account') : j<Account>('/api/account')),
   orders: (all = false) => (staticMode ? rpc<OrderRec[]>('orders', { all }) : j<OrderRec[]>(all ? '/api/orders?all=true' : '/api/orders')),
   fills: () => (staticMode ? rpc<FillRec[]>('fills') : j<FillRec[]>('/api/fills')),
-  order: (body: { symbol: string; side: 'BUY' | 'SELL'; type: OrderType; price: number | null; qty: number }) =>
+  order: (body: { symbol: string; side: 'BUY' | 'SELL'; type: OrderType; price: number | null; qty: number; role?: string }) =>
     staticMode ? rpc<{ ok: boolean; order: OrderRec }>('order', body) : post<{ ok: boolean; order: OrderRec }>('/api/order', body),
   cancel: (oid: number) => (staticMode ? rpc<{ ok: boolean; order?: OrderRec }>('cancel', { oid }) : post<{ ok: boolean; order?: OrderRec }>('/api/cancel', { oid })),
   cancelAll: (symbol?: string | null) =>

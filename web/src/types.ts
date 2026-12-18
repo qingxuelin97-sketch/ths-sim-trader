@@ -60,7 +60,7 @@ export interface MarketTable { total: number; offset: number; rows: MarketRow[];
 export interface SearchHit { symbol: string; code: string; name: string; py: string; board_cn: string }
 export interface Breadth { up: number; down: number; flat: number; limit_up: number; limit_down: number; amount: number; total: number }
 
-export interface Tick { time: string; price: number; vol: number; dir: 'B' | 'S' | ''; amt: number }
+export interface Tick { time: string; price: number; vol: number; dir: 'B' | 'S' | ''; amt: number; slot?: number }
 
 export interface MinutePoint { i: number; price: number; avg: number; vol: number; amt: number }
 export interface Minute { symbol: string; prev_close: number; up_limit: number; dn_limit: number; points: MinutePoint[] }
@@ -200,6 +200,7 @@ export interface FundingSnap {
 }
 
 export interface QuantStrategyRow {
+  cooldown_sec: number
   sid: string; name: string; desc: string; status: 'RUNNING' | 'PAUSED' | 'THROTTLED' | 'RETIRED'
   retire_reason: string; universe: string; signal: string; skip_midday_lull: boolean; exclude_st: boolean
   max_surv_tier: number; entry_threshold: number; take_profit_pct: number; stop_loss_pct: number

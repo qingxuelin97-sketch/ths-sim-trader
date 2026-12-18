@@ -113,8 +113,8 @@ export function KlineChart({ bars, period, title, sub, volDiv = 100, keys, digit
     const y = (v: number) => my0 + ((top - v) / (top - bot || 1)) * (my1 - my0)
 
     // 网格
-    for (let g = 1; g < 4; g++) hline(ctx, x0, x1, my0 + (g / 4) * (my1 - my0), '#DADADA', [1, 2])
-    hline(ctx, x0, x1, vy0 + LEG + (vh - LEG) / 2, '#DADADA', [1, 2])
+    for (let g = 1; g < 4; g++) hline(ctx, x0, x1, my0 + (g / 4) * (my1 - my0), C.grid, [1, 2])
+    hline(ctx, x0, x1, vy0 + LEG + (vh - LEG) / 2, C.grid, [1, 2])
 
     // 真实/模拟分界
     const simK = vis.findIndex((b) => b.sim)
@@ -140,7 +140,7 @@ export function KlineChart({ bars, period, title, sub, volDiv = 100, keys, digit
       const prevClose = gi > 0 ? bars[gi - 1].close : b.open
       const up = b.close > b.open || (b.close === b.open && b.close >= prevClose)
       const col = up ? C.up : C.down
-      const hollow = b.close > b.open
+      const hollow = b.close > b.open && C.bg === '#FFFFFF'
       const x = Math.round(xc(k)) + 0.5
       const yO = y(b.open), yC = y(b.close)
       const yTop = Math.round(Math.min(yO, yC)), yBot = Math.round(Math.max(yO, yC))
@@ -199,7 +199,7 @@ export function KlineChart({ bars, period, title, sub, volDiv = 100, keys, digit
         mm = Math.max(mm, Math.abs(md.dif[gi]), Math.abs(md.dea[gi]), Math.abs(md.bar[gi]))
       }
       const sy = (v: number) => st + ((mm - v) / (2 * mm)) * (sb - st)
-      hline(ctx, x0, x1, sy(0), '#C8C8C8', [2, 2])
+      hline(ctx, x0, x1, sy(0), C.gridDark, [2, 2])
       const lw = Math.max(1, Math.min(3, Math.round(bw / 3)))
       for (let k = 0; k < vis.length; k++) {
         const v = md.bar[start + k]
@@ -216,7 +216,7 @@ export function KlineChart({ bars, period, title, sub, volDiv = 100, keys, digit
         mx = Math.max(mx, kd.J[gi], kd.K[gi], kd.D[gi]); mn = Math.min(mn, kd.J[gi], kd.K[gi], kd.D[gi])
       }
       const sy = (v: number) => st + ((mx - v) / (mx - mn || 1)) * (sb - st)
-      for (const lv of [20, 50, 80]) hline(ctx, x0, x1, sy(lv), '#DADADA', [1, 2])
+      for (const lv of [20, 50, 80]) hline(ctx, x0, x1, sy(lv), C.grid, [1, 2])
       drawLine(kd.K, C.ma[0], sy)
       drawLine(kd.D, C.ma[1], sy)
       drawLine(kd.J, C.ma[2], sy)
@@ -237,6 +237,23 @@ export function KlineChart({ bars, period, title, sub, volDiv = 100, keys, digit
     ctx.fillText(fmt.big(vmax, 0), x0 - 4, vt + 4)
     ctx.fillText(fmt.big(vmax / 2, 0), x0 - 4, vt + (vb - vt) / 2)
 
+    if (document.documentElement.dataset.layout === 'terminal' && end === bars.length && vis.length) {
+      const last = vis[vis.length - 1]
+      const color = last.close >= (bars[end - 2]?.close ?? last.open) ? C.up : C.down
+      const yy = y(last.close)
+      ctx.save()
+      ctx.globalAlpha = 0.62
+      hline(ctx, x0, x1, yy, color, [4, 4])
+      ctx.globalAlpha = 1
+      ctx.fillStyle = color
+      ctx.fillRect(1, yy - 9, x0 - 1, 18)
+      ctx.fillStyle = '#10141c'
+      ctx.font = font(12, 700)
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(last.close.toFixed(digits), x0 / 2, yy, x0 - 6)
+      ctx.restore()
+    }
     // 最高 / 最低标注
     const marker = (k: number, v: number, yy: number) => {
       const x = xc(k)
@@ -244,13 +261,13 @@ export function KlineChart({ bars, period, title, sub, volDiv = 100, keys, digit
       const txt = v.toFixed(digits)
       ctx.font = font(12)
       const tw = ctx.measureText(txt).width
-      ctx.strokeStyle = '#555'
+      ctx.strokeStyle = C.axis
       ctx.lineWidth = 1
       ctx.beginPath()
       ctx.moveTo(x + (right ? 3 : -3), Math.round(yy) + 0.5)
       ctx.lineTo(x + (right ? 18 : -18), Math.round(yy) + 0.5)
       ctx.stroke()
-      ctx.fillStyle = '#333'
+      ctx.fillStyle = C.text
       ctx.textAlign = right ? 'left' : 'right'
       ctx.textBaseline = 'middle'
       ctx.fillText(txt, x + (right ? 21 : -21), yy)
@@ -294,9 +311,15 @@ export function KlineChart({ bars, period, title, sub, volDiv = 100, keys, digit
       ctx.textAlign = 'left'
       ctx.textBaseline = 'middle'
       let lx = x0 + 6
-      for (const [t, c] of items) { ctx.fillStyle = c; ctx.fillText(t, lx, yy); lx += ctx.measureText(t).width + 14 }
+      for (const [t, c] of items) {
+        const width = ctx.measureText(t).width
+        if (lx + width > w - 3) break
+        ctx.fillStyle = c
+        ctx.fillText(t, lx, yy)
+        lx += width + 14
+      }
     }
-    legend(TOP + LEG / 2 + 1, MA_N.map((n, i) => [`MA${n}:${mas[i][gi] === null ? '--' : (mas[i][gi] as number).toFixed(digits)}`, C.ma[i]]))
+    legend(TOP + LEG / 2 + 1, MA_N.slice(0, Math.max(1, Math.floor((w - x0) / 93))).map((n, i) => [`MA${n}:${mas[i][gi] === null ? '--' : (mas[i][gi] as number).toFixed(digits)}`, C.ma[i]]))
     legend(vy0 + LEG / 2 + 1, [
       [`VOL:${fmt.big(vols[gi], 2)}`, C.text],
       [`MA5:${vmas[0][gi] === null ? '--' : fmt.big(vmas[0][gi] as number, 2)}`, C.ma[0]],

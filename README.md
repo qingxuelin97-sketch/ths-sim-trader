@@ -1,12 +1,22 @@
 # 模拟炒股 · A 股全市场高拟真模拟交易（虚拟资金）
 
-沪深京全部 A 股（5,580 只，含 ST、*ST，不含新三板），界面照同花顺电脑版的白色皮肤一比一做。
+沪深京全部 A 股（5,580 只，含 ST、*ST，不含新三板），默认打开新版交易台，经典布局可在设置中切换。仅使用模拟资金。
 
-- **网页版（免安装）：** https://qingxuelin97-sketch.github.io/ths-sim-trader/ ，浏览器里直接运行同一套 Python 模拟内核（Pyodide）。
+- **原有网页版（免安装，此分支不自动部署）：** https://qingxuelin97-sketch.github.io/ths-sim-trader/ ，浏览器里直接运行同一套 Python 模拟内核（Pyodide）。
 - **本地版：** `start.bat`，或 `.venv\Scripts\python.exe run.py`，然后打开 http://127.0.0.1:8765 。本地版可以同时让更多股票跑完整撮合，速度更快。
 - **旧版（v1）：** `python run_legacy.py`，说明见 `docs/legacy-README.md`。旧版功能会按「路线图」逐项接回新版，不删。
 
 依赖通过 `python -m pip install -r requirements.txt` 安装，包含实时行情推送所需的 `wsproto`。改前端时运行 `cd web && npm ci && npm run build`。
+
+## 新版交易台
+
+- **看盘**。自选、持仓和涨幅榜与图表联动。界面保留图表周期，支持键盘选股、滚轮缩放、拖动回看和专注看盘。Ctrl + K 聚焦证券搜索，手机可切换自选、图表和交易。行情页双击证券进入图表。
+- **委托**。点击五档中的价格填入限价，选择买卖方向和数量后查看即时估算。模拟盘按当前可见十档计算可成交股数、加权均价、相对对手最优价的滑点和人民币费用。1 bp 表示万分之一。预估排除本账户反向挂单，五档单只看五档，竞价或暂存不产生即时成交估算。挂单尚未成交部分的未来费用不在估算内。最终以撮合、风控和结算回报为准。
+- **反馈**。盘口深度条、买卖量占比、价格变化和委托状态跟随行情更新。顶栏扬声器可调音量、静音和试听报单、成交、撤销、拒单四类音效，首次交互后才会播放。系统减少动态效果设置会关闭非必要动效。
+- **量化策略**。信号页显示五档失衡、主动成交、五分钟动量、异常挂单压力和当前筛选结果。通过初筛只代表该标的具备候选资格，仍受全池排序、策略状态、风控和报单规则限制。新版添加预设默认暂停，点击启动并确认后才会自动委托。调参时先验证全部字段，再一次性生效。策略仅管理自身成交形成的持仓，盈亏扣除交易费用，整笔持仓平仓后才计入胜率。停止某个策略只撤它自己的挂单，已成交持仓留在账户。旧存档中没有策略归属标记的持仓按手动持仓处理。
+- **兼容**。右上角设置可切换经典版，从经典版的系统菜单返回新版。经典版与新版使用同一账户和存档，专业工具通过更多菜单打开。
+
+本地运行使用 `start.bat`。开发时先启动 Python 服务，再在 `web` 目录运行 `npm ci` 和 `npm run dev`。只部署静态版本时按 Pages 工作流设置 `VITE_STATIC_MODE=1` 并生成行情分片。
 
 ## 全市场：沪深京每一只 A 股都能看、能交易
 
@@ -72,7 +82,7 @@ python tools/calib_breadth.py --table sim-109.jsonl sim-137.jsonl
 python tools/calib_prints.py --minutes 15 --seed 24
 ```
 
-## 界面（照同花顺电脑版，白色皮肤）
+## 经典版界面与快捷键
 
 - **菜单栏、工具栏：** 当前身份、总资产、日期、时间、交易阶段、速度。
 - **报价表：** 底部标签切换 自选股 / 沪深京A股 / 上证A股 / 深证A股 / 创业板 / 科创板 / 北证A股 / ST板块 / 持仓股 / 美股，点表头按任意列对全市场排序。
@@ -214,6 +224,9 @@ python tools/calib_prints.py --minutes 15 --seed 24
 | `GET /api/account`、`/api/orders`、`/api/fills`、`/api/regulation` | 账户、委托、成交、监管 |
 | `GET /api/workbench`、`POST /api/role/select` 等 | 身份、衍生品、配资、量化、做市、引导 |
 | `POST /api/control` | pause / resume / speed / next_day / run_to_close / save / reset_account |
+| `GET /api/x/desk_list` | 自选、持仓、行情排行和可用的历史价格序列 |
+| `GET /api/x/order_preview` | 只读盘口试算，参数为 symbol、side、type、qty、price |
+| `GET /api/x/signals` | 只读策略信号、候选筛选原因和当前策略持有量，按 symbol 查询 |
 | GET /api/x/statement | 当前身份对账单，可选 section=ledger 或 section=performance |
 | GET /api/x/price_volume?symbol=sz000001 | 按成交价分组的股数或手数 |
 | GET/POST /api/x/algo、GET /api/x/smart_size | 任务列表、创建、撤销及仓位计算 |

@@ -35,7 +35,7 @@ export function StockPage() {
   )
 }
 
-function ChartArea() {
+export function ChartArea() {
   const { sym, quote, minute, status, chartMode, setChartMode, chartKeys } = useSim()
   const [sub, setSub] = useState<SubInd>(() => (localStorage.getItem('sim.subind') === 'KDJ' ? 'KDJ' : 'MACD'))
   const [bars, setBars] = useState<{ key: string; bars: Bar[]; err: string | null } | null>(null)
@@ -178,7 +178,7 @@ const INFO_TABS: [InfoTab, string, string][] = [
   ['bi', '笔', '分时成交'], ['jia', '价', '分价表'], ['zi', '资', '资金流向'], ['chou', '筹', '筹码分布'], ['zhi', '值', '个股资料 F10'], ['gong', '公', '公告资讯'],
 ]
 
-function InfoPanel() {
+export function InfoPanel() {
   const { sym, quote, ticks, watch, toggleWatch, fillPrice, infoTab, setInfoTab, table } = useSim()
   const [profile, setProfile] = useState<Profile | null>(null)
   useEffect(() => {

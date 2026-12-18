@@ -14,6 +14,14 @@ const GREEN = '#009944'
 
 function computePalette(): ChartPalette {
   const isUS = typeof document !== 'undefined' && document.documentElement.dataset.palette === 'us'
+  if (typeof document !== 'undefined' && document.documentElement.dataset.layout === 'terminal') {
+    return {
+      bg: '#141923', grid: '#252d3b', gridDark: '#30394a', axis: '#95a3b9', text: '#e5edf9', text2: '#9aa9c0',
+      up: isUS ? '#28c5a0' : '#ff6173', down: isUS ? '#ff6173' : '#28c5a0', flat: '#b4bfd1',
+      line: '#69aaff', avg: '#f3bf66', cross: '#a4b5cc', tagBg: '#435370',
+      ma: ['#e0b85d', '#88b9ff', '#bf99ff', '#4dcbb0', '#fb8091'], blue: '#75b4ff',
+    }
+  }
   return {
     bg: '#FFFFFF',
     grid: '#EBEBEB',

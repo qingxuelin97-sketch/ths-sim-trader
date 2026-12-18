@@ -158,7 +158,7 @@ export function QuantDesk() {
       )}
       <Group
         title={`高频程序化红线（运行中 ${running} 个策略）`}
-        extra={<button className="btn btn-red" disabled={busy} onClick={() => run(() => api.quantAction({ action: 'kill', flatten: true }), '已一键熔断全部策略并平仓')}>一键熔断离场</button>}
+        extra={<button className="btn btn-red" disabled={busy} onClick={() => run(() => api.quantAction({ action: 'kill', flatten: true }), '已停止全部策略并尝试卖出可卖的策略持仓，请核对委托')}>停止全部并尝试平仓</button>}
       >
         <KV cols={4} items={[
           ['今日申报', `${fmt.int(quant.hft.day_orders)} / ${fmt.int(quant.hft.day_limit)}`],

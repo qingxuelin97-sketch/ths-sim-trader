@@ -5,6 +5,7 @@ import {
 } from './api'
 import { syncChartTheme, type ColorPalette } from './components/charts/canvas'
 import { TableModel } from './tableModel'
+import { cue } from './terminal/audio'
 import type {
   Account, Breadth, FillRec, Frame, ListRow, Minute, MinutePoint, OrderRec, Quote, Regulation, Status, Tick, UserEvent, Workbench,
 } from './types'
@@ -140,8 +141,8 @@ export function SimProvider({ children }: { children: ReactNode }) {
   const [watch, setWatch] = useState<string[]>(() => loadLocalWatch() ?? DEFAULT_WATCH)
   const [rowsVer, setRowsVer] = useState(0)
 
-  const [page, setPage] = useState<Page>('list')
-  const [chartMode, setChartModeState] = useState<ChartMode>(saved.chartMode === 'min5' || saved.chartMode === 'min' ? saved.chartMode : 'min')
+  const [page, setPage] = useState<Page>(() => localStorage.getItem('sim.layout') === 'classic' ? 'list' : 'stock')
+  const [chartMode, setChartModeState] = useState<ChartMode>(saved.chartMode ?? 'day')
   const [infoTab, setInfoTab] = useState<InfoTab>('bi')
   const [board, setBoardState] = useState<Board>('watch')
   const [sort, setSortState] = useState<SortKey | ''>('')
@@ -238,8 +239,9 @@ export function SimProvider({ children }: { children: ReactNode }) {
     api.account().then(setAccount).catch(() => {})
   }, [toast])
 
+  const lastEventRole = useRef<string>()
   const handleEvents = useCallback((events: UserEvent[]) => {
-    const keyOf = (e: any) => (e.type === 'fill' ? `f-${e.oid}-${e.date}-${e.time}-${e.qty}-${e.price}` : e.type === 'regulation' ? `r-${e.id}-${e.date}` : `${e.type}-${JSON.stringify(e)}`)
+    const keyOf = (e: any) => (e.type === 'fill' ? `f-${e.role}-${e.oid}-${e.date}-${e.time}-${e.qty}-${e.price}-${e.sequence}` : e.type === 'regulation' ? `r-${e.id}-${e.date}` : `${e.type}-${JSON.stringify(e)}`)
     if (seen.current === null) {
       seen.current = new Set(events.map(keyOf))
       return
@@ -258,7 +260,7 @@ export function SimProvider({ children }: { children: ReactNode }) {
         refreshReg()
       }
     }
-    if (hasFill) { refreshTrading(); refreshWorkbench() }
+    if (hasFill) { cue('fill'); refreshTrading(); refreshWorkbench() }
   }, [toast, refreshTrading, refreshWorkbench, refreshReg])
 
   const loadSymbol = useCallback((s: string) => {
@@ -304,6 +306,10 @@ export function SimProvider({ children }: { children: ReactNode }) {
         setQuote((prev) => (prev && prev.symbol === m.quote.symbol ? { ...prev, ...m.quote } : m.quote))
         setTicks((prev) => mergeTicks(m.ticks, prev))
         setMinute((prev) => mergeMinute(prev, m.minute_tail, m.quote))
+      }
+      if (m.account?.role !== lastEventRole.current) {
+        lastEventRole.current = m.account?.role
+        seen.current = null
       }
       handleEvents(m.events || [])
     }, setConn)
@@ -418,6 +424,7 @@ export function SimProvider({ children }: { children: ReactNode }) {
   const setTradeOpen = useCallback((v: boolean) => setTradeOpenState(v), [])
   const setTradeTab = useCallback((t: TradeTab) => setTradeTabState(t), [])
   const openTrade = useCallback((tab: TradeTab, opts?: { symbol?: string; price?: number | null; qty?: number | null }) => {
+    if (document.documentElement.dataset.layout === 'terminal') setPage('stock')
     setTradeOpenState(true)
     setTradeTabState(tab)
     if (opts?.symbol) setSym(opts.symbol)
@@ -535,6 +542,10 @@ function sameTick(a: Tick, b: Tick) {
 function mergeTicks(fresh: Tick[], prev: Tick[]): Tick[] {
   if (!fresh?.length) return prev
   if (!prev.length) return fresh
+  if (fresh[0].slot !== undefined) {
+    const slots = new Set(fresh.map(t => t.slot))
+    return [...fresh, ...prev.filter(t => !slots.has(t.slot))].slice(0, 1000)
+  }
   const k = fresh.findIndex((t) => sameTick(t, prev[0]))
   if (k === 0) return prev
   const add = k < 0 ? fresh : fresh.slice(0, k)

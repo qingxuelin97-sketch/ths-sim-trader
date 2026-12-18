@@ -9,7 +9,7 @@ type Item =
 const SEP: Item = { sep: true }
 
 /** 顶部菜单栏：系统 功能 报价 分析 交易 智能 工具 帮助 + 右侧身份/资产/时钟/速度 */
-export function MenuBar() {
+export function MenuBar({modern}: {modern: () => void}) {
   const s = useSim()
   const {
     status, account, workbench, sym, page, tradeOpen, confirmOrders, palette, watch,
@@ -39,6 +39,7 @@ export function MenuBar() {
 
   const MENUS: [string, Item[]][] = [
     ['系统', [
+      { label: '切换至新版交易台', run: modern },
       { label: '显示交易面板', key: 'F12', checked: tradeOpen, run: () => setTradeOpen(!tradeOpen) },
       { label: '下单前确认', checked: confirmOrders, run: () => setConfirmOrders(!confirmOrders) },
       SEP,

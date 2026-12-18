@@ -10,6 +10,8 @@ import { QuoteTable, rowHeight } from './views/QuoteTable'
 import { StockPage } from './views/StockPage'
 import { TradePanel } from './views/TradePanel'
 import { workerBridge, type BootState } from './workerClient'
+import { Terminal } from './terminal/Terminal'
+import { syncChartTheme } from './components/charts/canvas'
 
 const isTyping = (el: EventTarget | null) => {
   const t = el as HTMLElement | null
@@ -119,17 +121,26 @@ function useHotkeys(s: Sim) {
 
 function Shell() {
   const s = useSim()
+  const [classic, setClassic] = useState(() => localStorage.getItem('sim.layout') === 'classic')
+  useEffect(() => {
+    const layout = classic ? 'classic' : 'terminal'
+    document.documentElement.dataset.layout = layout
+    localStorage.setItem('sim.layout', layout)
+    syncChartTheme()
+  }, [classic])
   useHotkeys(s)
   useEffect(() => {
     document.title = s.page === 'stock' && s.quote ? `${s.quote.name} ${s.quote.code} - 模拟炒股` : '模拟炒股'
   }, [s.page, s.quote?.name])
   return (
     <div className="app" onContextMenu={(e) => { if (!isTyping(e.target)) e.preventDefault() }}>
-      <MenuBar />
-      <Toolbar />
-      <main className="main">{s.page === 'list' ? <QuoteTable /> : <StockPage />}</main>
-      <TradePanel />
-      <StatusBar />
+      {classic ? <>
+        <MenuBar modern={() => { setClassic(false); s.openStock(s.sym, 'day') }} />
+        <Toolbar />
+        <main className="main">{s.page === 'list' ? <QuoteTable /> : <StockPage />}</main>
+        <TradePanel />
+        <StatusBar />
+      </> : <Terminal classic={() => { setClassic(true); s.backToList() }} />}
       <WinHost />
       <KeySprite />
       <ToastHost />
@@ -139,6 +150,14 @@ function Shell() {
 }
 
 function BootScreen({ boot }: { boot: BootState }) {
+  if (localStorage.getItem('sim.layout') !== 'classic') {
+    return <main className="tr-boot"><section>
+      <h1>模拟交易</h1>
+      <progress aria-label="模拟引擎加载进度" value={boot.pct} max={100}/>
+      {boot.error ? <><p role="alert">{boot.error}</p><button onClick={() => window.location.reload()}>重新加载</button></>
+        : <p>{boot.stage}<span>{boot.pct}%</span></p>}
+    </section></main>
+  }
   return (
     <div className="boot">
       <div className="boot-box">
