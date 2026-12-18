@@ -232,3 +232,16 @@ def test_estimated_lhb_seats_are_one_consistent_set_ranked_by_amount():
             for y in s:
                 if x["seat"] == y["seat"] and x["seat"] != "机构专用":
                     assert (x["buy"], x["sell"], x["net"]) == (y["buy"], y["sell"], y["net"])
+
+
+def test_public_fund_quick_deploy_meets_80_percent_and_ten_ten_with_few_default_stocks():
+    from simcore import browser
+    eng = SimEngine(seed=3, load_state=False, state_file=None, whole_market=True,
+                    symbols=[s for s in browser.BROWSER_SEED])            # the web build's default set
+    eng.run_until(R.T_0930 + 60)
+    assert eng.select_role("public_fund", tier=0, quick_deploy=True)["ok"]
+    card = API.call(eng, "rulecard", {})
+    items = {x["key"]: x for g in card["groups"] for x in g["items"]}
+    assert items["equity_floor"]["status"] != "breach", items["equity_floor"]
+    held = [s for s, h in eng.user.holdings.items() if h.total > 0]
+    assert len(held) >= 9                                     # 80% under the 10% single-stock cap

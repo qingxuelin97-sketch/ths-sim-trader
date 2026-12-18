@@ -484,6 +484,11 @@ class RoleManager:
             return
         u = self.eng.user
         total_cap = u.cash
+        # holdings are always fully simulated: promote the basket (a fund needs ≥ 9 names to hold 80% in
+        # stocks under the 10% single-stock limit, so the few default stocks of the web build are not enough)
+        for s in b["weights"]:
+            if s not in self.eng.markets:
+                self.eng.ensure_l1(s)
         # Re-normalize weights so no stock exceeds max_single * total_cap
         raw = {s: min(w * invest_ratio, max_single) for s, w in b["weights"].items() if s in self.eng.markets}
         rem = max(0.0, invest_ratio - sum(raw.values()))
