@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Optional
 from . import rules as R
 from .regulation import TIER_CN
 from .book import BUY, SELL
+from .agents import round_lots
 
 if TYPE_CHECKING:
     from .engine import SimEngine
@@ -156,6 +157,8 @@ class QuantStrategy:
     peak_pnl: float = 0.0
     orders_today: int = 0
     spoof_blocks: int = 0
+    # Missing on older checkpoints. Unattributed positions stay under manual control.
+    lots: Optional[dict[str, dict]] = None
 
 
 class QuantStrategySystem:
@@ -241,17 +244,35 @@ class QuantStrategySystem:
             "signal_reverse_exit", "eod_flatten", "profit_lock_seal", "risk_lock_days",
             "max_positions", "budget_pct", "max_dd_pct", "cooldown_sec",
         )
-        for k in allowed:
-            if k in params and params[k] is not None:
-                cur = getattr(st, k)
-                if isinstance(cur, bool):
-                    setattr(st, k, bool(params[k]))
-                elif isinstance(cur, int):
-                    setattr(st, k, int(params[k]))
-                elif isinstance(cur, float):
-                    setattr(st, k, float(params[k]))
-                else:
-                    setattr(st, k, str(params[k]))
+        changes = {}
+        limits = {"entry_threshold": (0.01, 20), "max_positions": (1, 100),
+                  "budget_pct": (0.1, 100), "cooldown_sec": (1, 14400), "risk_lock_days": (1, 250),
+                  "max_surv_tier": (0, 3), "max_dd_pct": (0.01, 100), "time_stop_min": (1, 60000),
+                  "take_profit_pct": (0.01, 1000), "stop_loss_pct": (0.01, 100)}
+        choices = {"universe": {"A_SHARE", "GROWTH", "ALL", "BLUECHIP", "US"},
+                   "signal": {"credible_flow", "mean_reversion", "momentum_breakout"}}
+        for k, val in params.items():
+            if k not in allowed or val is None:
+                return {"ok": False, "err": f"未知或缺失的参数 {k}"}
+            cur = getattr(st, k)
+            if k in limits:
+                lo, hi = limits[k]
+                try:
+                    number = float(val)
+                except (TypeError, ValueError):
+                    number = math.nan
+                if (isinstance(val, bool) or not lo <= number <= hi or
+                        (type(cur) is int and not number.is_integer())):
+                    return {"ok": False, "err": f"{k} 超出范围 {lo} – {hi} 或格式无效"}
+                changes[k] = type(cur)(number)
+            elif k in choices and str(val) in choices[k]:
+                changes[k] = str(val)
+            elif type(cur) is bool and type(val) is bool:
+                changes[k] = val
+            else:
+                return {"ok": False, "err": f"{k} 格式无效"}
+        for k, val in changes.items():
+            setattr(st, k, val)
         self._log(sid, "调参", f"更新策略「{st.name}」参数")
         return {"ok": True}
 
@@ -277,84 +298,191 @@ class QuantStrategySystem:
 
     def kill(self, sid: Optional[str] = None, flatten: bool = False) -> dict[str, Any]:
         """Stage 4 Kill Switch: immediately stop one or all strategies, cancel pending orders, optionally flatten."""
-        targets = [self.strategies[sid]] if (sid and sid in self.strategies) else list(self.strategies.values())
+        if sid is not None and sid not in self.strategies:
+            return {"ok": False, "err": "策略不存在"}
+        targets = [self.strategies[sid]] if sid else list(self.strategies.values())
+        cancelled = flattened = pending = 0
         for st in targets:
             st.status = "RETIRED"
-            st.retire_reason = "人工一键熔断离场"
-            self._log(st.sid, "熔断离场", f"策略「{st.name}」已强制停机" + ("并尝试平仓" if flatten else ""))
-        # Cancel open orders
-        for o in list(self.eng.user_orders.values()):
-            if o["status"] in ("已报", "部成", "暂存"):
-                self.eng.cancel_order(o["oid"])
-        flattened = 0
-        if flatten:
-            for s, h in list(self.eng.user.holdings.items()):
-                lk = self.locks.get(s)
-                if lk and lk.mode in ("PROFIT_LOCK", "MANUAL_HOLD"):
-                    continue
-                m = self.eng.markets.get(s)
-                if m and not m.suspended and h.sellable > 0:
-                    px = (m.book.best_bid() or m.last_or_prev()) / 100.0
-                    r = self.eng.place_order(s, "SELL", "LIMIT", max(m.dn / 100.0, px - 0.02), h.sellable)
-                    if r.get("ok"):
-                        flattened += 1
-        return {"ok": True, "killed": len(targets), "flattened": flattened}
+            st.retire_reason = "人工停机"
+            for o in list(self.eng.user_orders.values()):
+                if o.get("strategy") == st.sid and o["status"] in ("已报", "部成", "暂存"):
+                    if self.eng.cancel_order(o["oid"]).get("ok"):
+                        cancelled += 1
+                    else:
+                        pending += 1
+            if flatten:
+                for sym, lot in list((st.lots or {}).items()):
+                    m = self.eng.markets.get(sym)
+                    h = self.eng.user.holdings.get(sym)
+                    lock = self.locks.get(sym)
+                    if not m or not h or m.suspended or m.phase != "CONTINUOUS" or (
+                            lock and lock.mode in ("PROFIT_LOCK", "MANUAL_HOLD")):
+                        continue
+                    bid = m.book.best_bid()
+                    qty = min(lot["qty"], h.sellable)
+                    if bid and qty > 0:
+                        result = self.eng.place_order(sym, "SELL", "LIMIT", bid / 100, qty, strategy=st.sid)
+                        flattened += int(result.get("ok", False))
+            self._log(st.sid, "停机", f"{st.name} 已停止，仅处理本策略订单和持仓")
+        return {"ok": True, "killed": len(targets), "flattened": flattened,
+                "cancelled": cancelled, "pending": pending}
+
+    def _clock(self):
+        return self.eng.day_index * (R.DAY_END - R.T_0930) + max(0, self.eng.t - R.T_0930)
+
+    def on_execution(self, rec, qty, price, fee):
+        """Only actual fills change cost and statistics, including delayed fills."""
+        sym = rec["symbol"]
+        st = self.strategies.get(rec.get("strategy"))
+        if st is None:
+            if rec["side"] == "卖出":
+                # Manual sales consume any unassigned shares first.
+                remaining = self.eng.user.holdings[sym].total
+                for strategy in self.strategies.values():
+                    lot = (strategy.lots or {}).get(sym)
+                    if lot:
+                        lot["qty"] = min(lot["qty"], remaining)
+                        remaining -= lot["qty"]
+                        if not lot["qty"]:
+                            self._forget(strategy, sym)
+            return
+        if st.lots is None:
+            st.lots = {}
+        if rec["side"] == "买入":
+            lot = st.lots.setdefault(sym, {"qty": 0, "pnl": 0.0})
+            value = lot["qty"] * st.entry_prices.get(sym, 0.0) + price * qty + fee
+            lot["qty"] += qty
+            st.entry_times.setdefault(sym, self._clock())
+            st.entry_prices[sym] = value / lot["qty"]
+            return
+        lot = st.lots.get(sym)
+        if not lot:
+            return
+        basis = st.entry_prices[sym]
+        sold = min(qty, lot["qty"])
+        gain = (price - basis) * sold - fee * sold / qty
+        st.realized_pnl += gain
+        st.peak_pnl = max(st.peak_pnl, st.realized_pnl)
+        lot["pnl"] += gain
+        lot["qty"] -= sold
+        if lot["qty"] == 0:
+            st.trades += 1
+            if lot["pnl"] > 0:
+                st.wins += 1
+                st.stop_counts[sym] = 0
+            elif lot["pnl"] < 0:
+                st.stop_counts[sym] = st.stop_counts.get(sym, 0) + 1
+                if st.stop_counts[sym] >= 2 or (1 - price / basis) * 100 >= st.stop_loss_pct * 1.3:
+                    self.locks[sym] = StockLock(sym, "RISK_LOCK", "连续亏损或深度止损",
+                                                self.eng.day_index + st.risk_lock_days)
+            self._log(st.sid, "平仓成交", f"{sym} 本轮扣费后盈亏 {lot['pnl']:+,.2f} 元")
+            self._forget(st, sym)
+
+    @staticmethod
+    def _forget(st, sym):
+        st.lots.pop(sym, None)
+        st.entry_times.pop(sym, None)
+        st.entry_prices.pop(sym, None)
 
     # ------------------------------------------------------------------ Execution Loop
-    def _eligible_market(self, st: QuantStrategy, m: "StockMarket") -> bool:
-        if m.suspended or m.phase != "CONTINUOUS":
-            return False
+    def _gate(self, st, m):
+        if m.suspended or m.phase != "CONTINUOUS" or m._phase_accepts():
+            return "停牌或非连续竞价"
         if st.exclude_st and m.spec.board == "ST":
-            return False
-        if st.universe == "US" and not m.is_us:
-            return False
-        if st.universe == "A_SHARE" and m.is_us:
-            return False
-        if st.universe == "GROWTH" and m.spec.board not in ("CHINEXT", "STAR", "BSE"):
-            return False
-        if st.universe == "BLUECHIP" and m.spec.style != "large":
-            return False
-        tier = self.eng.regulator.stock_tier_level(m.sym)
-        if tier > st.max_surv_tier:
-            # Automatically risk-lock stocks in 严重异常波动 / 停牌核查
-            if tier >= 2 and m.sym not in self.locks:
-                self.locks[m.sym] = StockLock(
-                    m.sym, "RISK_LOCK", f"该股{TIER_CN.get(tier, '监管关注')}，自动拉黑",
-                    self.eng.day_index + st.risk_lock_days,
-                )
-            return False
+            return "排除风险警示股"
+        if ((st.universe == "US" and not m.is_us) or (st.universe == "A_SHARE" and m.is_us)
+                or (st.universe == "GROWTH" and m.spec.board not in ("CHINEXT", "STAR", "BSE"))
+                or (st.universe == "BLUECHIP" and m.spec.style != "large")):
+            return "不在策略股票池"
+        if self.eng.regulator.stock_tier_level(m.sym) > st.max_surv_tier:
+            return "超过监管等级上限"
         lk = self.locks.get(m.sym)
-        if lk and lk.mode in ("RISK_LOCK", "MANUAL_BAN"):
-            return False
-        return True
+        if lk and lk.mode in ("RISK_LOCK", "MANUAL_BAN") and (lk.until_day < 0 or lk.until_day > self.eng.day_index):
+            return lk.reason
+        return ""
 
-    def _compute_signal(self, st: QuantStrategy, m: "StockMarket") -> tuple[float, bool]:
-        """Return (signal_score, blocked_by_spoof)."""
-        spoof = m.spoof_pressure()
-        # Anti-spoofing guard: if giant fake buy wall appears without trade confirmation, block buy signal!
-        if spoof > 0.38:
+    def _eligible_market(self, st, m):
+        reason = self._gate(st, m)
+        if reason == "超过监管等级上限":
+            tier = self.eng.regulator.stock_tier_level(m.sym)
+            if tier >= 2 and m.sym not in self.locks:
+                self.locks[m.sym] = StockLock(m.sym, "RISK_LOCK", TIER_CN.get(tier, "监管关注"),
+                                              self.eng.day_index + st.risk_lock_days)
+        return not reason
+
+    @staticmethod
+    def _factors(m):
+        return {"book": m.imbalance(5, credible=True), "flow": m.trade_flow_imbalance(),
+                "momentum": m.ret_over(300.0) * 100, "spoof": m.spoof_pressure(),
+                "reversion": (1 - m.last_or_prev() / max(1, m.vwap() * 100)) * 100}
+
+    @staticmethod
+    def _score(st, f):
+        if st.signal == "momentum_breakout":
+            return 0.8 * (f["momentum"] + f["book"] + f["flow"])
+        if st.signal == "mean_reversion":
+            return f["reversion"] + (0.6 if f["flow"] > 0.1 else -0.4)
+        return 0.55 * f["book"] + 0.45 * f["flow"]
+
+    def _compute_signal(self, st, m):
+        factors = self._factors(m)
+        if factors["spoof"] > 0.38:
             st.spoof_blocks += 1
             return -0.5, True
+        return self._score(st, factors), False
 
-        if st.signal == "credible_flow":
-            c_imb = m.imbalance(5, credible=True)
-            t_flow = m.trade_flow_imbalance()
-            return 0.55 * c_imb + 0.45 * t_flow, False
+    def _size(self, st, m):
+        ask = m.book.best_ask()
+        if not ask:
+            return 0, 0
+        cap = min(m.up, ask + 1)
+        depth = m.book.available_to(BUY, cap, exclude_owner=self.eng.user.aid)
+        budget = min(self.eng.user.free_cash * 0.85,
+                     self.eng.funding.main_force_own_equity() * st.budget_pct / 100)
+        cash = max(0.0, budget - (m.fx_rate if m.is_us else self.eng.user_agents[m.sym].fees.commission_min))
+        qty = min(depth, cash / (cap / 100 * m.fx_rate * 1.0005),
+                  R.max_order_qty(m.spec.board, m.spec.exchange, False))
+        return round_lots(m.spec.board, qty), cap
 
-        if st.signal == "momentum_breakout":
-            r5 = m.ret_over(300.0) * 100.0
-            c_imb = m.imbalance(5, credible=True)
-            t_flow = m.trade_flow_imbalance()
-            return r5 * 0.8 + (c_imb + t_flow) * 0.8, False
+    def _occupied(self):
+        return ({s for s, h in self.eng.user.holdings.items() if h.total} |
+                {r["symbol"] for r in self.eng.user_orders.values()
+                 if r["side"] == "买入" and r["status"] in ("已报", "部成", "暂存")})
 
-        if st.signal == "mean_reversion":
-            px = m.last_or_prev() / 100.0
-            vwap = m.vwap() or (m.prev_close / 100.0)
-            drop_pct = (vwap - px) / max(0.01, vwap) * 100.0
-            t_flow = m.trade_flow_imbalance()
-            return drop_pct + (0.6 if t_flow > 0.1 else -0.4), False
-
-        return m.imbalance(5, credible=True), False
+    def decisions(self, sym, sid=None):
+        """Observe all presets without starting them or changing locks, counters, or funds."""
+        m = self.eng.markets[sym]
+        f = self._factors(m)
+        occupied = self._occupied()
+        rows = []
+        for st in self.strategies.values():
+            if sid and st.sid != sid:
+                continue
+            score = self._score(st, f)
+            reason = self._gate(st, m)
+            quantity, cap = self._size(st, m) if not reason else (0, 0)
+            if not reason:
+                if sym in occupied:
+                    reason = "已有持仓或未完成买单"
+                elif len(occupied) >= st.max_positions:
+                    reason = "达到持仓数量上限"
+                elif st.skip_midday_lull and R.session_regime(self.eng.t)[0] == "MIDDAY_LULL":
+                    reason = "午盘休眠"
+                elif st.eod_flatten and self.eng.t >= R.T_1457 - 600:
+                    reason = "尾盘停止建仓"
+                elif f["spoof"] > 0.38:
+                    reason = "异常挂单压力过高"
+                elif score <= st.entry_threshold:
+                    reason = "信号未超过阈值"
+                elif not quantity:
+                    reason = "可用资金或盘口深度不足"
+            rows.append({"sid": st.sid, "name": st.name, "status": st.status, "reason": reason,
+                         "score": round(score, 4), "threshold": st.entry_threshold,
+                         "qty": quantity if not reason else 0, "cap": cap / 100 if cap else None,
+                         "owned": (st.lots or {}).get(sym, {}).get("qty", 0)})
+        return {"symbol": sym, "role": self.eng.active_role if not hasattr(self.eng, "_prof") else self.eng._prof.role_id,
+                "time": R.clock_str(self.eng.t), "factors": {k: round(v, 5) for k, v in f.items()}, "rows": rows}
 
     def step(self, dt: float) -> None:
         if R.phase(self.eng.t) != "CONTINUOUS":
@@ -390,7 +518,7 @@ class QuantStrategySystem:
             st.last_eval_t = self.eng.t
 
             # Stage 4: Check strategy decay / max drawdown auto-retire
-            eq = max(1.0, self.eng.derivatives.total_net_equity())
+            eq = max(1.0, self.eng.funding.main_force_own_equity())
             dd_pct = max(0.0, (st.peak_pnl - st.realized_pnl) / eq * 100.0)
             win_rate = (st.wins / st.trades) if st.trades > 0 else 1.0
             if dd_pct >= st.max_dd_pct:
@@ -406,7 +534,7 @@ class QuantStrategySystem:
 
             # Stage 2 & Stage 3: Manage existing holdings (Lock check + Exit rules)
             for sym, h in list(self.eng.user.holdings.items()):
-                if h.total <= 0 or sym not in self.eng.markets:
+                if h.total <= 0 or sym not in self.eng.markets or sym not in (st.lots or {}):
                     continue
                 m = self.eng.markets[sym]
                 if m.suspended:
@@ -426,7 +554,7 @@ class QuantStrategySystem:
                     continue
                 cur_cny = (m.last_or_prev() / 100.0) * m.fx_rate
                 ret_pct = (cur_cny / entry_cny - 1.0) * 100.0
-                held_min = (self.eng.t - st.entry_times.get(sym, self.eng.t)) / 60.0
+                held_min = (self._clock() - st.entry_times.get(sym, self._clock())) / 60.0
                 sig, _ = self._compute_signal(st, m)
 
                 exit_reason = None
@@ -442,36 +570,26 @@ class QuantStrategySystem:
                     exit_reason = f"微观信号反转 ({sig:.2f})"
 
                 if exit_reason:
-                    bid = m.book.best_bid() or m.last_or_prev()
-                    r = self.eng.place_order(sym, "SELL", "LIMIT", max(m.dn, bid - 1) / 100.0, h.sellable)
+                    bid = m.book.best_bid()
+                    n = min(h.sellable, st.lots[sym]["qty"])
+                    if bid is None or not n or any(o.get("strategy") == st.sid and o["symbol"] == sym and
+                            o["side"] == "卖出" and o["status"] in ("已报", "部成", "暂存")
+                            for o in self.eng.user_orders.values()):
+                        continue
+                    r = self.eng.place_order(sym, "SELL", "LIMIT", max(m.dn, bid - 1) / 100, n, strategy=st.sid)
                     if r.get("ok"):
                         st.orders_today += 1
-                        st.trades += 1
-                        pnl = (cur_cny - entry_cny) * h.sellable
-                        st.realized_pnl += pnl
-                        st.peak_pnl = max(st.peak_pnl, st.realized_pnl)
-                        if pnl > 0:
-                            st.wins += 1
-                        else:
-                            st.stop_counts[sym] = st.stop_counts.get(sym, 0) + 1
-                            if st.stop_counts[sym] >= 2 or ret_pct <= -st.stop_loss_pct * 1.3:
-                                self.locks[sym] = StockLock(
-                                    sym, "RISK_LOCK",
-                                    f"连续止损/大跌({ret_pct:.1f}%)，黑名单冷却{st.risk_lock_days}日防接飞刀",
-                                    self.eng.day_index + st.risk_lock_days,
-                                )
-                                self._log(st.sid, "风控锁股", f"{m.spec.name} 加入风险黑名单冷却 {st.risk_lock_days} 日")
-                        st.entry_times.pop(sym, None)
-                        st.entry_prices.pop(sym, None)
-                        self._log(st.sid, "卖出平仓", f"{m.spec.name} {h.sellable}股 · {exit_reason} · 盈亏 {pnl:+,.0f}元")
+                        self._log(st.sid, "卖出申报", f"{m.spec.name} {n} 股 · {exit_reason}")
+                    else:
+                        self._log(st.sid, "委托拒绝", r.get("err", "卖出失败"))
 
             # Stage 1: Entry scan (respect 4-session gate!)
             if st.skip_midday_lull and reg_key == "MIDDAY_LULL":
                 continue
             if st.eod_flatten and self.eng.t >= R.T_1457 - 600.0:
                 continue
-            active_pos = sum(1 for h in self.eng.user.holdings.values() if h.total > 0)
-            if active_pos >= st.max_positions:
+            occupied = self._occupied()
+            if len(occupied) >= st.max_positions:
                 continue
 
             best_m = None
@@ -479,38 +597,31 @@ class QuantStrategySystem:
             for m in self.eng.markets.values():
                 if not self._eligible_market(st, m):
                     continue
-                if self.eng.user.h(m.sym).total > 0:
+                if m.sym in occupied:
                     continue
                 if m.sealed_up():
                     continue
                 sig, blocked = self._compute_signal(st, m)
-                if not blocked and sig > best_sig:
+                if not blocked and sig > best_sig and self._size(st, m)[0] > 0:
                     best_sig = sig
                     best_m = m
 
             if best_m is not None:
-                budget = min(self.eng.user.free_cash * 0.85, eq * (st.budget_pct / 100.0))
-                ask = best_m.book.best_ask() or best_m.last_or_prev()
-                px_cny = (ask / 100.0) * best_m.fx_rate
-                raw_q = budget / max(0.01, px_cny)
-                q = int(raw_q) if best_m.is_us else int(raw_q // 100) * 100
-                if best_m.spec.board == "STAR" and 0 < q < 200:
-                    q = 200
-                if q > 0:
-                    r = self.eng.place_order(best_m.sym, "BUY", "LIMIT", min(best_m.up, ask + 1) / 100.0, q)
-                    if r.get("ok"):
-                        st.orders_today += 1
-                        st.entry_times[best_m.sym] = self.eng.t
-                        st.entry_prices[best_m.sym] = px_cny
-                        self._log(st.sid, "买入建仓",
-                                  f"{best_m.spec.name} {q}股 @ {ask / 100:.2f} (信号={best_sig:.2f}, 时段={reg_key})")
+                qty, cap = self._size(st, best_m)
+                r = self.eng.place_order(best_m.sym, "BUY", "LIMIT", cap / 100, qty, strategy=st.sid)
+                if r.get("ok"):
+                    st.orders_today += 1
+                    self._log(st.sid, "买入申报", f"{best_m.spec.name} {qty} 股 · 限价 {cap / 100:.2f} · 信号 {best_sig:.2f}")
+                else:
+                    self._log(st.sid, "委托拒绝", r.get("err", "买入失败"))
 
     def end_of_day(self) -> None:
         for st in self.strategies.values():
             st.orders_today = 0
+            st.last_eval_t = -1e9
 
     def snapshot(self) -> dict[str, Any]:
-        eq = max(1.0, self.eng.derivatives.total_net_equity())
+        eq = max(1.0, self.eng.funding.main_force_own_equity())
         u_day, u_1s = self.eng.regulator.hft_stats("U")
         return {
             "hft": {
@@ -528,7 +639,7 @@ class QuantStrategySystem:
                 "take_profit_pct": s.take_profit_pct, "stop_loss_pct": s.stop_loss_pct,
                 "time_stop_min": s.time_stop_min, "signal_reverse_exit": s.signal_reverse_exit,
                 "eod_flatten": s.eod_flatten, "profit_lock_seal": s.profit_lock_seal,
-                "risk_lock_days": s.risk_lock_days, "max_positions": s.max_positions,
+                "risk_lock_days": s.risk_lock_days, "max_positions": s.max_positions, "cooldown_sec": s.cooldown_sec,
                 "budget_pct": s.budget_pct, "max_dd_pct": s.max_dd_pct,
                 "trades": s.trades, "wins": s.wins,
                 "win_rate_pct": round(s.wins / s.trades * 100.0, 1) if s.trades else 0.0,

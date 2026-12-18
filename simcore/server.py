@@ -21,6 +21,7 @@ STATIC = Path(__file__).resolve().parent / "static"
 
 
 class OrderReq(BaseModel):
+    role: Optional[str] = None
     symbol: str
     side: str                      # BUY / SELL
     type: str = "LIMIT"            # LIMIT / CP_BEST / OWN_BEST / IOC / B5_IOC / B5_TL / FOK
@@ -219,6 +220,8 @@ def create_app(engine: Optional[SimEngine] = None, run_loop: bool = True) -> Fas
 
     @app.post("/api/order")
     async def api_order(req: OrderReq) -> JSONResponse:
+        if req.role and req.role != eng().active_role:
+            return JSONResponse({"ok": False, "err": "账户已切换，请重新确认委托"}, status_code=409)
         r = eng().place_order(req.symbol, req.side, req.type, req.price, req.qty)
         return JSONResponse(r, status_code=200 if r.get("ok") else 400)
 

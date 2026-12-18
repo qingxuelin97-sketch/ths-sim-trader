@@ -163,8 +163,8 @@ def ticks(eng: SimEngine, sym: str, n: int = 80) -> list[dict[str, Any]]:
     m = eng.markets[sym]
     if not m.is_us:
         return [{"time": R.clock_str(t), "price": _p(p), "vol": qty / 100,
-                 "dir": "B" if net > 0 else ("S" if net < 0 else ""), "amt": cents / 100}
-                for _, t, p, qty, net, cents in itertools.islice(reversed(m.prints), n)]
+                 "dir": "B" if net > 0 else ("S" if net < 0 else ""), "amt": cents / 100, "slot": slot}
+                for slot, t, p, qty, net, cents in itertools.islice(reversed(m.prints), n)]
     div = 1 if m.is_us else 100
     out = []
     for rec in itertools.islice(reversed(m.tape), n):

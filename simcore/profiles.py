@@ -88,8 +88,9 @@ class EngineView:
         else:
             setattr(self._eng, name, value)
 
-    def place_order(self, symbol: str, side: str, otype: str, price: Optional[float], qty: int) -> dict:
-        return self._eng.place_order(symbol, side, otype, price, qty, role=self._prof.role_id)
+    def place_order(self, symbol: str, side: str, otype: str, price: Optional[float], qty: int,
+                    *, strategy: Optional[str] = None) -> dict:
+        return self._eng.place_order(symbol, side, otype, price, qty, role=self._prof.role_id, strategy=strategy)
 
     def cancel_order(self, oid: int) -> dict:
         return self._eng.cancel_order(oid, role=self._prof.role_id)

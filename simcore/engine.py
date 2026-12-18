@@ -910,6 +910,10 @@ class SimEngine:
             f = {"time": R.clock_str(m.t), "date": self.date, "oid": o.oid, "symbol": rec["symbol"],
                  "name": rec["name"], "side": rec["side"], "price": price / 100.0, "qty": qty,
                  "amount": round(amt, 2), "fee": round(fee, 2), "role": prof.role_id}
+            f["sequence"] = entry["id"]
+            if rec.get("strategy"):
+                f["strategy"] = rec["strategy"]
+            prof.quant_sys.on_execution(rec, qty, price * m.fx_rate / 100.0, fee)
             prof.fills.append(f)
             if len(prof.fills) > 2000:
                 del prof.fills[:500]
@@ -933,7 +937,7 @@ class SimEngine:
             pass
 
     def place_order(self, symbol: str, side: str, otype: str, price: Optional[float], qty: int,
-                    role: Optional[str] = None) -> dict:
+                    role: Optional[str] = None, *, strategy: Optional[str] = None) -> dict:
         prof = self.profiles.get(role) if role else self.prof
         if prof is None:
             return {"ok": False, "err": "该身份尚未开户"}
@@ -944,6 +948,10 @@ class SimEngine:
         m = self.markets.get(sym) or self.ensure_l1(sym)
         if m is None:
             return {"ok": False, "err": "该股票不在模拟股票池中"}
+        if side.upper() not in ("BUY", "B", "买入", "SELL", "S", "卖出"):
+            return {"ok": False, "err": "无效的委托方向"}
+        if price is not None and (not math.isfinite(price) or price <= 0):
+            return {"ok": False, "err": "委托价必须是有效正数"}
         sd = BUY if side.upper() in ("BUY", "B", "买入") else SELL
         otype = (otype or "LIMIT").upper()
         pc = int(round(price * 100)) if (price is not None and otype == "LIMIT") else None
@@ -953,6 +961,8 @@ class SimEngine:
                "otype": otype, "otype_cn": R.ORDER_TYPES.get(otype, otype),
                "price": (pc / 100.0) if pc else None, "qty": int(qty), "filled": 0, "amount": 0.0,
                "avg_price": 0.0, "status": "已报", "time": R.clock_str(m.t), "date": self.date, "msg": ""}
+        if strategy:
+            rec["strategy"] = strategy  # must precede synchronous fills in m.submit
         if m.phase == "PRE_OPEN":
             if otype != "LIMIT":
                 return {"ok": False, "err": "开盘前仅接受限价委托"}
@@ -1275,6 +1285,8 @@ class SimEngine:
         return {"ok": False, "err": f"未知资金压力操作: {action}"}
 
     def quant_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if payload.get("role") and payload["role"] != self.active_role:
+            return {"ok": False, "err": "账户已切换，请重新确认策略"}
         qs = self.quant_sys
         starting = (action == "preset" and payload.get("auto_start", True)) or \
                    (action == "toggle" and payload.get("run") is not False)

@@ -61,6 +61,17 @@ def announcements(eng: "SimEngine", symbol: Optional[str] = None, limit: int = 1
 
 
 def call(eng: "SimEngine", method: str, a: dict[str, Any]) -> Any:
+    if method in ("order_preview", "signals"):
+        from .execution import preview
+        sym = _sym(eng, a.get("symbol"), promote=False)
+        if sym not in eng.markets:
+            raise ValueError("等待该标的盘口就绪")
+        if method == "order_preview":
+            return preview(eng, eng.markets[sym], a)
+        return eng.quant_sys.decisions(sym, a.get("sid"))
+    if method == "desk_list":
+        from .execution import desk_list
+        return desk_list(eng, a.get("board", "watch"), int(a.get("offset", 0)))
     if method == "rulecard":
         from . import rulecards as RC
         return RC.build(eng, a.get("role") or None, _sym(eng, a.get("symbol")))

@@ -178,6 +178,8 @@ def handle_rpc(method, args_json):
         elif method == "fills":
             res = list(reversed(_eng.user_fills[-300:]))
         elif method == "order":
+            if a.get("role") and a["role"] != _eng.active_role:
+                raise ValueError("账户已切换，请重新确认委托")
             r = _eng.place_order(a["symbol"], a["side"], a.get("type", "LIMIT"), a.get("price"), int(a["qty"]))
             if not r.get("ok"):
                 return json.dumps({"ok": False, "err": r.get("err", "委托失败")}, ensure_ascii=False)
