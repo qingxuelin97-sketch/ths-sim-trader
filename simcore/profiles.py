@@ -122,6 +122,8 @@ class Profile:
         self.quant_sys = QuantStrategySystem(self.view)
         self.role = RoleManager(self.view, role_id=role_id, tier=self.tier)
         self.prog_reported = False          # 程序化交易报告（量化身份启动策略前须报告）
+        from .algos import AlgoBook
+        self.algos = AlgoBook(eng, self)     # 条件单与算法单（每个身份账户各一本）
 
     # -- summary for the role switcher -------------------------------------------------
     def equity(self) -> float:

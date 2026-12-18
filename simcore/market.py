@@ -97,6 +97,8 @@ class StockMarket:
         self.minute_hist: deque = deque(maxlen=5)        # past days' minute lines for 五日分时
 
     # ------------------------------------------------------------------ state
+    style_exp = 0.0            # size-style exposure (set by the engine from the whole-market layer)
+
     def _reset_day_state(self) -> None:
         self.ev_left = 0.0
         self.ev_end = 0.0
@@ -836,8 +838,9 @@ class StockMarket:
                 keep.append(o)
         self.cage_pending = keep
 
-    def step(self, dt: float, d_market: float) -> None:
-        """Advance this stock by dt sim-seconds.  d_market = market factor increment (log)."""
+    def step(self, dt: float, d_market: float, d_style: float = 0.0) -> None:
+        """Advance this stock by dt sim-seconds.  d_market = market factor increment (log);
+        d_style = size-style factor increment (exposure self.style_exp, see market_l0)."""
         if self.suspended:
             self.t = min(R.DAY_END, self.t + dt)
             return
@@ -856,7 +859,7 @@ class StockMarket:
             dW = self.rng.gauss(0.0, 1.0) * math.sqrt(self._var_i * w * dt)
         else:
             dW = 0.0
-        d_pub = self.spec.beta * d_market + dW
+        d_pub = self.spec.beta * d_market + self.style_exp * d_style + dW
         # intraday sentiment: Ornstein–Uhlenbeck, e-folding 30 min, s.d. from the real variance ratio
         if self.spec.noise_frac > 0 and k is not None and self.phase == "CONTINUOUS":
             a = math.exp(-dt / ev.SENTIMENT_TAU_SEC)
@@ -912,7 +915,7 @@ class StockMarket:
             a.on_news(self, jump)
 
     # --------------------------------------------------------------- day roll
-    def start_day(self, day_index: int, date: str, overnight_market: float) -> None:
+    def start_day(self, day_index: int, date: str, overnight_market: float, overnight_style: float = 0.0) -> None:
         self.day_index = day_index
         self.date = date
         self._reset_day_state()
@@ -936,7 +939,7 @@ class StockMarket:
         # overnight: the gap s.d. matches the stock's real |open/prev_close − 1|
         tot_gap = (g * sig_gap) ** 2
         var_gap_i = max(0.15 * tot_gap, tot_gap - (b * gm * sm * vm) ** 2)
-        d = b * overnight_market + self.rng.gauss(0.0, math.sqrt(var_gap_i))
+        d = b * overnight_market + self.style_exp * overnight_style + self.rng.gauss(0.0, math.sqrt(var_gap_i))
         self.fv += d
         self.belief += d
         self.S = 0.0                      # transient impact does not survive the night

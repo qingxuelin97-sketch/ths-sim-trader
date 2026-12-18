@@ -110,6 +110,18 @@ def call(eng: "SimEngine", method: str, a: dict[str, Any]) -> Any:
     if method == "hunter":
         from . import radar as RD
         return RD.hunter(eng, int(a.get("limit") or 50))
+    if method == "algo":
+        from .algos import KINDS
+        book = (eng.profiles.get(a.get("role")) if a.get("role") else eng.prof).algos
+        act = str(a.get("action", "list"))
+        if act == "create":
+            return book.create(str(a.get("kind", "")), a)
+        if act == "cancel":
+            return book.cancel(str(a.get("id", "")))
+        return {"tasks": book.list(), "kinds": KINDS}
+    if method == "smart_size":
+        from .algos import smart_size
+        return smart_size(eng, eng.prof, a)
     if method == "live":
         lv = getattr(eng, "live", None)
         if lv is None:

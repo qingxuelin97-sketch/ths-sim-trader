@@ -617,3 +617,12 @@ select.ot-in { padding: 0 1px; }
 /* 快进 */
 .mb-ff { padding: 0 6px; height: 17px; line-height: 15px; border: 1px solid #E9A3A3; background: #FFF4F4; color: #C41E1E; animation: mbff 1s steps(2) infinite; }
 @keyframes mbff { 50% { opacity: .55; } }
+
+/* 条件单与算法单 */
+.algo-kinds { display: flex; flex-wrap: wrap; gap: 2px; padding: 2px 0 4px; border-bottom: 1px solid #D8D8D8; }
+.algo-k { height: 22px; padding: 0 10px; border: 1px solid #C8C8C8; background: #F6F6F6; color: #333; cursor: pointer; }
+.algo-k.on { background: #fff; border-color: #E4393C; color: #C41E1E; font-weight: 700; }
+.algo-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 12px; padding: 4px 0; }
+.algo-form label { display: flex; align-items: center; justify-content: space-between; gap: 6px; color: #555; }
+.algo-form input, .algo-form select { width: 120px; height: 20px; }
+.algo-log { max-height: 140px; overflow: auto; color: #555; font-size: 12px; line-height: 18px; }

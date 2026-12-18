@@ -50,6 +50,7 @@ export function TradePanel() {
               <T id="other" label="其他持仓" sub />
             </>
           )}
+          <button className="tp-node" onClick={() => openWin('algo')}><span>条件单</span></button>
           <button className="tp-node" onClick={() => openWin('role', 'card')}><span>规则卡</span></button>
           <button className="tp-node" onClick={() => openWin('role', 'hall')}><span>身份账户</span></button>
           <button className="tp-node" onClick={() => openWin('live')}><span>实盘交易</span></button>

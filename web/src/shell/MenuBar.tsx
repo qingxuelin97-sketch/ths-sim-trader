@@ -92,6 +92,7 @@ export function MenuBar() {
       { label: '卖出', key: 'F2', run: () => openTrade('sell') },
       { label: '撤单', key: 'F3', run: () => openTrade('cancel') },
       { label: '查询', key: 'F4', run: () => openTrade('funds') },
+      { label: '条件单与算法单…', run: win('algo') },
       { label: '实盘交易（真实五档）', run: win('live') },
       SEP,
       { label: '规则卡', run: win('role', 'card') },

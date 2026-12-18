@@ -82,6 +82,7 @@ class SimEngine:
         self.idx_book = None
         self._hs300 = (snap or {}).get("hs300") or []
         self._np_rng = np.random.default_rng(seed + 7) if np is not None else None
+        self._l0_dS, self._style_on = 0.0, 0.0
         if self.l0 is not None:
             self.sigma_market = float(self.l0.market_sigma or self.sigma_market)
         if self.l0 is not None:
@@ -137,6 +138,7 @@ class SimEngine:
         saved = self._load() if (load_state and state_file is not None) else None
         for i, spec in enumerate(self.specs):
             m = StockMarket(spec, self, seed * 1000 + i)
+            m.style_exp = self._style_exp(spec.symbol)
             self.markets[spec.symbol] = m
         if saved:
             self._apply_saved(saved)
@@ -337,10 +339,13 @@ class SimEngine:
         self.regulator.new_day()
         self.us_halt_until, self.us_halt_reason, self.mwcb_level = -1.0, "", 0
         self._dormant.clear()
-        self._l0_t, self._l0_dM = 0.0, 0.0
+        self._l0_t, self._l0_dM, self._l0_dS = 0.0, 0.0, 0.0
+        # 大小盘风格：隔夜部分（与市场因子同样按隔夜方差占比）
+        self._style_on = (float(self._np_rng.standard_normal()) * self.gap_frac_market * self.v_market
+                          if self._np_rng is not None else 0.0)
         if self.l0 is not None:
             self._l0_dI = np.zeros(len(self.l0.industries))
-            self.l0.start_day(self.day_index, self.date, overnight, self.regime_shock)
+            self.l0.start_day(self.day_index, self.date, overnight, self.regime_shock, self._style_on)
             if self.idx_book is None:
                 self.idx_book = IndexBook(self.l0, self._hs300)
             else:
@@ -353,7 +358,7 @@ class SimEngine:
                    if a.get("suspend") and a["day"] == self.day_index - 1}
         for m in self.markets.values():
             m.suspended = (m.sym in suspend) or self.regulator.is_stock_suspended(m.sym)
-            m.start_day(self.day_index, self.date, overnight)
+            m.start_day(self.day_index, self.date, overnight, self._style_on)
             for a in self.regulator.announcements:
                 if a["symbol"] == m.sym and a["day"] == self.day_index - 1:
                     m.attention += 1.5
@@ -399,6 +404,7 @@ class SimEngine:
             fund_res = prof.funding.end_of_day(day_bench.get("sh000300", 0.0))
             prof.quant_sys.end_of_day()
             prof.role.end_of_day(deriv_res, fund_res)
+            prof.algos.end_of_day()
         self.save()
         self.emit({"type": "close", "day": self.day_index, "date": self.date})
 
@@ -459,8 +465,11 @@ class SimEngine:
             if k is not None and prev_phase in ("CONTINUOUS", "CLOSE_AUCTION"):
                 var = (self.sigma_market * self.v_market) ** 2 * (1.0 - self.gap_frac_market ** 2)
                 dM = self.rng.gauss(0.0, math.sqrt(var * ev.INTRADAY_VAR_W[k] / 300.0 * h))
+                dS = (float(self._np_rng.standard_normal()) * self.v_market
+                      * math.sqrt((1.0 - self.gap_frac_market ** 2) * ev.INTRADAY_VAR_W[k] / 300.0 * h)
+                      if self._np_rng is not None else 0.0)
             else:
-                dM = 0.0
+                dM = dS = 0.0
             self.M += dM
             for idx in self.index_state:
                 idx["idio"] += self.rng.gauss(0.0, 0.002 * math.sqrt(h / R.DAY_END))
@@ -468,12 +477,13 @@ class SimEngine:
             if self.l0 is not None:
                 # the whole-market layer moves in ~3-second steps (quote tables refresh every 2-3 s)
                 self._l0_dM += dM
+                self._l0_dS += dS
                 self._l0_dI = self._l0_dI + self._industry_moves(k, prev_phase, h)
                 due = (int(t_new // L0_STEP) != int(self._l0_t // L0_STEP)
                        or any(self._l0_t < x <= t_new for x in (R.T_0925, R.T_0930, R.T_1457, R.DAY_END)))
                 if due:
-                    self.l0.step(self._l0_t, t_new, self._l0_dM, self._l0_dI)
-                    self._l0_t, self._l0_dM = t_new, 0.0
+                    self.l0.step(self._l0_t, t_new, self._l0_dM, self._l0_dI, self._l0_dS)
+                    self._l0_t, self._l0_dM, self._l0_dS = t_new, 0.0, 0.0
                     self._l0_dI = np.zeros(len(self.l0.industries))
             for m in self.markets.values():
                 plan = getattr(m, "news_plan", None)
@@ -482,7 +492,7 @@ class SimEngine:
                     if not m.suspended:
                         m.inject_news(j, title)
                         self.emit({"type": "news", "symbol": m.sym, "title": title})
-                m.step(h, dM)
+                m.step(h, dM, dS)
             self.t = t_new
             if self.l0 is not None and self._l0_t == t_new:
                 for sym, m in self.markets.items():
@@ -496,6 +506,8 @@ class SimEngine:
             for prof in list(self.profiles.values()):
                 prof.quant_sys.step(h)
                 prof.role.step(h)
+                if prof.algos.tasks:
+                    prof.algos.step()
             remaining -= h
             if R.phase(self.t) == "CONTINUOUS":
                 self._release_preopen()
@@ -685,6 +697,11 @@ class SimEngine:
         return False
 
     # ------------------------------------------------------- whole market (L0 ↔ L1)
+    def _style_exp(self, sym: str) -> float:
+        if self.l0 is None or sym not in self.l0.index:
+            return 0.0
+        return float(self.l0.style[self.l0.index[sym]])
+
     def _industry_moves(self, k: Optional[int], phase: str, h: float):
         n = len(self.l0.industries)
         if k is None or phase not in ("CONTINUOUS", "CLOSE_AUCTION"):
@@ -724,6 +741,7 @@ class SimEngine:
             if spec is None:
                 return None
             m = StockMarket(spec, self, self.seed * 1000 + 100_000 + self.l0.index[sym])
+            m.style_exp = self._style_exp(sym)
             last_real = spec.history[-1]["date"] if spec.history else ""
             m.history = list(spec.history) + [b for b in self.l0.bar_history(sym) if b["date"] > last_real]
             m.prev_close = st["prev_close"]
@@ -1052,7 +1070,7 @@ class SimEngine:
                 "style": p.role.public_fund_style, "prog_reported": p.prog_reported,
                 "holdings": {s: {"old": h.old + h.new, "cost": h.cost}
                              for s, h in u.holdings.items() if h.total > 0},
-                "fills": p.fills[-500:]}
+                "fills": p.fills[-500:], "algos": p.algos.state()}
 
     def _restore_profiles(self, d: dict) -> None:
         profs = d.get("profiles")
@@ -1084,6 +1102,8 @@ class SimEngine:
             prof.opened_date = str(st.get("opened_date", self.date))
             prof.role.public_fund_style = str(st.get("style", "equity"))
             prof.prog_reported = bool(st.get("prog_reported", False))
+            if st.get("algos"):
+                prof.algos.load_state(st["algos"])
             self.profiles[rid] = prof
         if not self.profiles:
             self.profiles["main_force"] = Profile(self, "main_force", 0, 1_000_000.0)

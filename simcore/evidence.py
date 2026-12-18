@@ -304,6 +304,10 @@ LATENT_VOL_FRACTION = 0.85
 # Default overnight share of daily s.d. when a stock has no real target:
 # real |gap| / σ ≈ 0.21–0.34 → gap s.d. ≈ 0.27–0.43 σ.
 OVERNIGHT_SD_FRAC = 0.33
+# 大小盘风格因子：真实近 250 个交易日上证指数与全市场等权日收益的相关系数 0.83、等权对上证的回归
+# 斜率 1.43（tools/calib_breadth.py）；没有风格因子时模拟为 0.92 / 1.69。按方差分解，上证指数
+# 需要约 0.38%/日 的独立于市场因子的风格波动，才能把相关系数降到 0.83。
+STYLE_INDEX_SD = 0.0038
 # Intraday sentiment swings (OU) e-folding time.  ASSUMPTION 30 min, matching the
 # horizon of the real variance ratio used to size them (universe._noise_frac).
 SENTIMENT_TAU_SEC = 1800.0

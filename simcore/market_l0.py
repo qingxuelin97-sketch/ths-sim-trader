@@ -34,10 +34,13 @@ from . import rules as R
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 UNIVERSE_FILE = DATA_DIR / "universe" / "universe.json"
 
-# ASSUMPTION: 消息跳变到达率（每只股票每个交易日），热门股 ×3；幅度 s.d. = 2.5σ。
-JUMP_PER_DAY = 0.04
+# 消息跳变：到达率（每只股票每个交易日，热门股 ×3）、幅度 s.d. = 2.5σ、向上占比。
+# 到达率与向上占比由 tools/calib_breadth.py 用真实引擎对照真实日K标定（2026-07-06 起 113 个交易日）：
+# 跌停 26.5 家/日（主板新增 18.6）、涨停 70.5 家/日，截面标准差 3.0%。幅度 s.d. 仍是假设（ASSUMPTION）。
+JUMP_PER_DAY = 0.033
 JUMP_HOT_MULT = 3.0
 JUMP_SD_SIGMA = 2.5
+JUMP_UP_SHARE = 0.55
 SESSION_SEC = R.T_1500 - R.T_0930          # 4 h of trading on the sim clock (lunch skipped)
 
 BOARD_CODE = {"MAIN": 0, "ST": 1, "STAR": 2, "CHINEXT": 3, "BSE": 4}
@@ -119,7 +122,10 @@ class WholeMarket:
         # the stock's real σ already contains its big-move days: the continuous part is what is left
         # after the expected event variance (rate × E[size²]) is taken out
         ev_var = (self.ev_up + self.ev_dn) * (self.ev_lo ** 2 + self.ev_lo * self.ev_hi + self.ev_hi ** 2) / 3.0
-        self.sig_id = np.sqrt(np.maximum(0.25 * self.sig_id ** 2, self.sig_id ** 2 - ev_var))
+        # …and after the expected news-jump variance (rate × (JUMP_SD_SIGMA·σ)²): before this was taken out
+        # the jumps were counted twice — cross-sectional s.d. 3.5% vs real 3.0%, 41 limit-downs/day vs 26.5
+        jump_var = JUMP_PER_DAY * np.where(self.hot, JUMP_HOT_MULT, 1.0) * (JUMP_SD_SIGMA * self.sigma) ** 2
+        self.sig_id = np.sqrt(np.maximum(0.25 * self.sig_id ** 2, self.sig_id ** 2 - ev_var - jump_var))
         self.lu_prev = np.array([bool(v) for v in cols.get("lu_last", [0] * self.N)])
         self.ld_prev = np.array([bool(v) for v in cols.get("ld_last", [0] * self.N)])
         self.ev_drift = np.zeros(self.N)
@@ -136,6 +142,15 @@ class WholeMarket:
         self.vmult = np.ones(self.N)
         self.l1 = np.zeros(self.N, dtype=bool)
         self.attention = np.zeros(self.N)            # added on news / announcements, decays
+        # 大小盘风格暴露：流通市值对数的标准化值 × κ；κ 使上证指数（沪市按总市值加权）的风格波动
+        # 等于 evidence.STYLE_INDEX_SD（每单位风格因子）
+        lcap = np.log(np.maximum(1e6, self.float_shares * self.pc))
+        z = np.clip((lcap - lcap.mean()) / max(1e-9, lcap.std()), -2.5, 3.5)
+        z = z - z.mean()
+        sh = np.array([s.startswith("sh") for s in self.syms])
+        w = self.total_shares * self.pc * sh
+        b_sse = float((w * z).sum() / max(1.0, w.sum()))
+        self.style = z * (ev.STYLE_INDEX_SD / b_sse if b_sse > 0.1 else 0.0)
         self.hist: list[dict[str, Any]] = []         # simulated daily bars (one dict of arrays per day)
         self.day_index = 0
         self.date = ""
@@ -171,7 +186,8 @@ class WholeMarket:
         self.opened = False
 
     # --------------------------------------------------------------- day cycle
-    def start_day(self, day_index: int, date: str, overnight_market: float, regime_shock: float) -> None:
+    def start_day(self, day_index: int, date: str, overnight_market: float, regime_shock: float,
+                  overnight_style: float = 0.0) -> None:
         self.day_index = day_index
         self.date = date
         self._new_day_arrays()
@@ -187,7 +203,7 @@ class WholeMarket:
         s_gap = self.gap * 1.2533 * self.v
         mkt_part = (self.beta_m * abs(overnight_market))
         idio_sd = np.sqrt(np.maximum(0.15 * s_gap ** 2, s_gap ** 2 - mkt_part ** 2))
-        g = self.beta_m * overnight_market + idio_sd * rng.standard_normal(self.N)
+        g = self.beta_m * overnight_market + self.style * overnight_style + idio_sd * rng.standard_normal(self.N)
         # 事件：方向、幅度、开始时间、持续时间
         p_up = np.where(self.lu_prev, self.cont_up, self.ev_up)
         p_dn = np.where(self.ld_prev, self.cont_dn, self.ev_dn)
@@ -238,7 +254,7 @@ class WholeMarket:
         self.first_day[:] = False
 
     # ------------------------------------------------------------------- step
-    def step(self, t_prev: float, t_new: float, dM: float, dI: np.ndarray) -> None:
+    def step(self, t_prev: float, t_new: float, dM: float, dI: np.ndarray, dS: float = 0.0) -> None:
         if t_new < R.T_0925:
             return
         if not self.opened and t_prev < R.T_0925 + 1e-9 <= t_new + 1e-9:
@@ -257,7 +273,7 @@ class WholeMarket:
         eps = rng.standard_normal(self.N)          # fat tails come from the event process
         # idiosyncratic intraday part: the overnight share of variance is taken out
         sid = self.sig_id * np.sqrt(np.maximum(0.2, 1.0 - (self.gap * 1.2533 / self.sigma) ** 2))
-        dx = self.beta_m * dM + self.beta_i * dI[self.ind] + sid * self.v * math.sqrt(w) * eps
+        dx = self.beta_m * dM + self.beta_i * dI[self.ind] + self.style * dS + sid * self.v * math.sqrt(w) * eps
         active = self.ev_drift != 0
         if active.any():
             f = np.clip((t_new - self.ev_t0) / self.ev_dur, 0.0, 1.0)
@@ -267,7 +283,10 @@ class WholeMarket:
         lam = (JUMP_PER_DAY * h / SESSION_SEC) * np.where(self.hot, JUMP_HOT_MULT, 1.0) * (1.0 + self.attention)
         jump = rng.random(self.N) < lam
         if jump.any():
-            dx[jump] += rng.standard_normal(int(jump.sum())) * JUMP_SD_SIGMA * self.sigma[jump]
+            nj = int(jump.sum())
+            # news jumps are skewed up in A shares (real limit-ups outnumber limit-downs ≈2.7:1)
+            sgn = np.where(rng.random(nj) < JUMP_UP_SHARE, 1.0, -1.0)
+            dx[jump] += sgn * np.abs(rng.standard_normal(nj)) * JUMP_SD_SIGMA * self.sigma[jump]
             self.attention[jump] += 1.0
         self.x = np.where(rows, self.x + dx, self.x)
         lat = self.pc * np.exp(self.x)
