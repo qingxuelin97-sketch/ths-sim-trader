@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import { api, fmt, sgn } from '../api'
 import { Group } from '../shell/Dialogs'
@@ -142,6 +142,74 @@ export function RoleConsole({ onHall }: { onHall: () => void }) {
   )
 }
 
+const QS_CN: Record<string, string> = { RUNNING: '运行中', PAUSED: '已暂停', THROTTLED: '降频', RETIRED: '已退役' }
+
+interface SignalRow { sid: string; name: string; status: string; reason: string; score: number; threshold: number; qty: number; cap: number | null; owned: number }
+interface Signals { symbol: string; time: string; factors: { book: number; flow: number; momentum: number; spoof: number; reversion: number }; rows: SignalRow[] }
+const signed = (v: number, d = 3) => `${v > 0 ? '+' : ''}${v.toFixed(d)}`
+
+/** 当前股信号诊断：各策略此刻的信号分、阈值和不入场原因（只读，不下单、不改计数） */
+function SignalPanel({ sym, name }: { sym: string; name?: string }) {
+  const [sig, setSig] = useState<Signals | null>(null)
+  const [err, setErr] = useState('')
+  useEffect(() => {
+    let live = true
+    const load = () => api.x<Signals>('signals', { symbol: sym })
+      .then((r) => { if (live) { setSig(r); setErr('') } })
+      .catch((e) => { if (live) { setSig(null); setErr(e?.message ?? String(e)) } })
+    void load()
+    const t = window.setInterval(load, 2000)
+    return () => { live = false; window.clearInterval(t) }
+  }, [sym])
+  const f = sig?.factors
+  return (
+    <Group title={`当前股信号诊断：${name ?? sym}`} extra={<span className="w-dim">{sig ? `${sig.time} · 只读观察，不会下单` : ''}</span>}>
+      {err ? <div className="dt-empty">{err}</div> : !sig || !f ? <div className="dt-empty">正在读取…</div> : (
+        <>
+          <KV cols={5} items={[
+            ['盘口失衡（可信五档）', signed(f.book), sgn(f.book)],
+            ['主动成交方向', signed(f.flow), sgn(f.flow)],
+            ['5 分钟涨跌%', signed(f.momentum, 2), sgn(f.momentum)],
+            ['低于均价%', signed(f.reversion, 2)],
+            ['假墙压力', f.spoof.toFixed(2), f.spoof > 0.38 ? 'down' : ''],
+          ]} />
+          <div className="dt-wrap">
+            <table className="dt num">
+              <thead>
+                <tr>
+                  <th className="l">策略</th><th className="l">状态</th><th>信号分</th><th>入场阈值</th><th className="l">入场条件</th>
+                  <th>可买(股)</th><th>限价</th><th>本策略持仓</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sig.rows.map((r) => {
+                  const met = !r.reason
+                  const active = r.status === 'RUNNING' || r.status === 'THROTTLED'
+                  return (
+                    <tr key={r.sid}>
+                      <td className="l">{r.sid} {r.name}</td>
+                      <td className="l">{QS_CN[r.status] ?? r.status}</td>
+                      <td className={r.score > r.threshold ? 'up' : ''}>{signed(r.score)}</td>
+                      <td>{r.threshold}</td>
+                      <td className={`l ${met ? (active ? 'up' : '') : 'dt-msg'}`}>
+                        {met ? (active ? '满足，策略将按规则申报' : '满足，但策略未运行，不会下单') : r.reason}
+                      </td>
+                      <td>{met ? fmt.int(r.qty) : '--'}</td>
+                      <td>{met && r.cap ? r.cap.toFixed(2) : '--'}</td>
+                      <td>{r.owned ? fmt.int(r.owned) : '--'}</td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+            {sig.rows.length === 0 && <div className="dt-empty">尚未加载策略，请从上方预设中添加</div>}
+          </div>
+        </>
+      )}
+    </Group>
+  )
+}
+
 /** 量化策略：四段式生命周期 + 高频红线 + 锁股状态机 */
 export function QuantDesk() {
   const { sym, quote, workbench } = useSim()
@@ -190,7 +258,7 @@ export function QuantDesk() {
                   <td className="l">{s.sid}</td>
                   <td className="l" title={s.desc}>{s.name}{s.retire_reason && <div className="dt-msg down">离场：{s.retire_reason}</div>}</td>
                   <td className={`l st-${s.status === 'RUNNING' ? 'ok' : s.status === 'THROTTLED' ? 'warn' : s.status === 'RETIRED' ? 'bad' : 'idle'}`}>
-                    {({ RUNNING: '运行中', PAUSED: '已暂停', THROTTLED: '降频', RETIRED: '已退役' } as Record<string, string>)[s.status] ?? s.status}
+                    {QS_CN[s.status] ?? s.status}
                   </td>
                   <td>{s.win_rate_pct}%</td>
                   <td>{s.trades}</td>
@@ -219,6 +287,7 @@ export function QuantDesk() {
           {quant.strategies.length === 0 && <div className="dt-empty">尚未加载策略，请从上方预设中添加</div>}
         </div>
       </Group>
+      <SignalPanel sym={sym} name={quote?.name} />
       <div className="w-cols">
         <Group title={`锁股状态机（${quant.locks.length}）`}>
           <div className="btn-row">
