@@ -245,3 +245,27 @@ def test_public_fund_quick_deploy_meets_80_percent_and_ten_ten_with_few_default_
     assert items["equity_floor"]["status"] != "breach", items["equity_floor"]
     held = [s for s, h in eng.user.holdings.items() if h.total > 0]
     assert len(held) >= 9                                     # 80% under the 10% single-stock cap
+
+
+def test_role_accounts_lhb_main_force_and_live_survive_a_restart(tmp_path):
+    f = tmp_path / "state.json"
+    eng = SimEngine(seed=9, load_state=False, state_file=f, symbols=["sz000001", "sz000721"], whole_market=False)
+    eng.run_until(R.T_0930 + 120)
+    m = eng.markets["sz000001"]
+    assert eng.place_order("sz000001", "BUY", "LIMIT", m.book.best_ask() / 100.0, 1000)["ok"]
+    eng.run_until(eng.t + 10)
+    held = eng.user.h("sz000001").total
+    assert eng.select_role("private_hedge", tier=0)["ok"]
+    API.call(eng, "sandbox", {"action": "enable"})
+    API.call(eng, "sandbox", {"action": "start", "symbol": "sz000721"})
+    eng.live.ingest(_qt("sz000001", "平安银行", 10.0, 9.95, [(9.99, 30)], [(10.00, 50)], "20261218100000", 10.95, 8.96))
+    assert eng.live.place("sz000001", "BUY", 10.00, 1000)["ok"]
+    eng.run_until(R.DAY_END)                                 # close: 龙虎榜 is built
+    n_lhb = len(eng.regulator.lhb_hist)
+    eng.save()
+    eng2 = SimEngine(seed=9, load_state=True, state_file=f, symbols=["sz000001", "sz000721"], whole_market=False)
+    assert set(eng2.profiles) == {"main_force", "private_hedge"} and eng2.active_role == "private_hedge"
+    assert eng2.profiles["main_force"].account.h("sz000001").total == held
+    assert len(eng2.regulator.lhb_hist) == n_lhb
+    assert "sz000721" in eng2.mainforce.campaigns and eng2.mainforce.sandbox_on
+    assert eng2.live.account.h("sz000001").total == 1000
