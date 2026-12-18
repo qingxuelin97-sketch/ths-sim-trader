@@ -6,14 +6,18 @@ import { useSim, type WinId, type WinState } from '../store'
 import { PortfolioView } from '../views/PortfolioView'
 import { FundDesk, MarketMakerDesk, QuantDesk } from '../views/ProDeskView'
 import { ReviewView } from '../views/ReviewView'
+import { DiscloseWin } from '../windows/DiscloseWin'
 import { HelpWin } from '../windows/HelpWin'
+import { LhbWin } from '../windows/LhbWin'
+import { LiveWin } from '../windows/LiveWin'
 import { RoleCenter } from '../windows/RoleCenter'
+import { SandboxWin } from '../windows/SandboxWin'
 import { ShortLine } from '../windows/ShortLine'
 
 interface WinDef { title: string; w: number; h: number; render: (tab: string | undefined, setTab: (t: string) => void) => ReactNode }
 
 const DEFS: Record<WinId, WinDef> = {
-  role: { title: '身份中心', w: 1120, h: 720, render: (t, set) => <RoleCenter tab={t} onTab={set} /> },
+  role: { title: '身份中心', w: 1180, h: 740, render: (t, set) => <RoleCenter tab={t} onTab={set} /> },
   deriv: { title: '衍生品 · 融资融券 · 大宗交易', w: 1040, h: 660, render: (t, set) => <DerivativesDesk tab={t} onTab={set} /> },
   funding: { title: '配资与资金压力', w: 1000, h: 640, render: () => <FundingDesk /> },
   fund: { title: '基金申赎', w: 1000, h: 640, render: () => <FundDesk /> },
@@ -23,6 +27,10 @@ const DEFS: Record<WinId, WinDef> = {
   portfolio: { title: '账户总览', w: 1140, h: 700, render: (t, set) => <PortfolioView tab={t} onTab={set} /> },
   shortline: { title: '短线精灵', w: 460, h: 560, render: () => <ShortLine /> },
   help: { title: '帮助', w: 640, h: 600, render: (t, set) => <HelpWin tab={t} onTab={set} /> },
+  lhb: { title: '龙虎榜', w: 1180, h: 700, render: () => <LhbWin /> },
+  disclose: { title: '权益披露 · 举牌 · 公告', w: 1060, h: 680, render: () => <DiscloseWin /> },
+  live: { title: '实盘交易（真实五档 · 纸面成交）', w: 1060, h: 640, render: () => <LiveWin /> },
+  sandbox: { title: '主力沙盒（上帝视角）', w: 1000, h: 640, render: () => <SandboxWin /> },
 }
 
 function WinFrame({ win, top }: { win: WinState; top: boolean }) {

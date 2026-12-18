@@ -306,6 +306,13 @@ def profile(eng: SimEngine, sym: str) -> dict[str, Any]:
     m = eng.markets[sym]
     sp = m.spec
     hp = sp.holders or getattr(eng, "holder_profiles", {}).get(sym) or {}
+    if not hp and sp.board != "US":
+        from .universe import load_f10
+        hp = load_f10(sym)
+        if hp:
+            sp.holders = hp
+    if eng.l0 is not None and sym in eng.l0.index and not hp.get("total_shares"):
+        hp = dict(hp, total_shares=float(eng.l0.total_shares[eng.l0.index[sym]]))
     plans = [a for a in m.announcements if a.get("kind") in ("减持计划", "减持进展", "减持完成", "解禁")]
     return {
         "symbol": sym, "code": sp.code, "name": sp.name, "sector": sp.sector, "board_cn": R.BOARD_CN[sp.board],
@@ -423,9 +430,14 @@ def rule_summary() -> list[dict[str, str]]:
         {"name": "维持涨跌停", "rule": "涨跌停价剩余申报巨大且占该价位≥30%，持续10分钟以上"},
         {"name": "集合竞价异常", "rule": "开盘/收盘集合竞价成交较大、占比≥30%且价格变动超阈值"},
         {"name": "程序化交易", "rule": "单账户每秒申报+撤单≥300笔或全日≥20000笔认定为高频交易"},
-        {"name": "风险警示股票", "rule": "单账户当日累计买入不超过50万股"},
-        {"name": "监管措施", "rule": "20个交易日内逐级：口头警示→书面警示→重点监控→限制账户交易(该股票3个交易日)"},
-        {"name": "个股五级动态监管", "rule": "Lv.1 异动公告 → Lv.2 重点监控小黑屋(暂停融资/降阈值) → Lv.3 问询澄清 → Lv.4 强制停牌1~3日 → Lv.5 单户限买30万股"},
+        {"name": "风险警示股票", "rule": "同一投资者当日累计买入单只风险警示股票不超过50万股（本人全部身份账户合并；只对ST股）"},
+        {"name": "监管措施", "rule": "口头警示→书面警示→重点监控→限制账户交易（该股票3个交易日）；20个交易日内逐级升级为模拟设定"},
+        {"name": "异常波动", "rule": "连续3个交易日收盘价涨跌幅偏离值累计达到±20%（主板）/±30%（创业板、科创板）/±12%（风险警示）：公司公告，交易所公布3日龙虎榜"},
+        {"name": "严重异常波动", "rule": "10个交易日偏离值累计+100%/−50%、30个交易日+200%/−70%（主板另含10日内3次同向异常波动）：公司披露核查公告，无法披露的停牌核查"},
+        {"name": "持股5%举牌", "rule": "本人全部账户合计持股达到总股本5%：3日内报告并公告，期间不得买卖；之后每触及5%刻度同样处理，每触及1%刻度次日公告（证券法第六十三条）"},
+        {"name": "短线交易", "rule": "持股5%以上股东6个月内买入后卖出、卖出后买入，所得收益归公司（证券法第四十四条）"},
+        {"name": "龙虎榜", "rule": "主板日收盘价偏离值±7%、振幅15%、换手率20%的前五只；创业板、科创板涨跌幅±15%、振幅30%、换手率30%的前五只：公布买卖金额最大的前五名席位"},
+        {"name": "融资监控", "rule": "单只股票融资余额达到流通市值25%时次一交易日暂停融资买入，降至20%以下恢复"},
     ]
 
 

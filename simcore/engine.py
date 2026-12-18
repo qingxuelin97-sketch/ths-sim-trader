@@ -19,10 +19,13 @@ from .retail import RetailPopulation
 from .agents import (HotMoney, Institution, QuantAlpha, QuantMM, UserAgent,
                      lot_of, round_lots)
 from .book import BUY, SELL, Order
-from .derivatives import DerivativesDesk
+from .derivatives import DerivativesDesk, step_futures_basis
 from .funding import FundingPressureSystem
 from .market import CLASS_CN, StockMarket
 from .quant_sys import QuantStrategySystem
+from .live import LiveDesk
+from .mainforce import MainForceManager
+from .profiles import ROLE_OWNER, Profile, is_user, role_of
 from .regulation import Regulator
 from .roles import RoleManager
 from .universe import INDICES, StockSpec, build_universe, load_index_history, make_spec
@@ -67,6 +70,8 @@ class SimEngine:
         self.state_file = state_file
         self._oid = 0
         self.regulator = Regulator(self)
+        self.mainforce = MainForceManager(self)
+        self.live = LiveDesk(self)
         self.specs: list[StockSpec] = build_universe()
         if symbols:
             self.specs = [s for s in self.specs if s.symbol in symbols]
@@ -106,12 +111,15 @@ class SimEngine:
         self.last_real_date = last
         self.date = _next_weekday(_dt.date.fromisoformat(last)).isoformat()
         self.t = 0.0
-        self.user = Account("U", "U", user_cash)
-        self.user_initial = user_cash
-        self.user_orders: dict[int, dict[str, Any]] = {}
-        self.user_fills: list[dict[str, Any]] = []
-        self.user_events: deque = deque(maxlen=200)
-        self.user_preopen: list[tuple] = []
+        self.fut_basis: dict[str, float] = {"IF": -0.004, "IH": -0.002, "IC": -0.008, "IM": -0.011, "ES": 0.001}
+        # 本人名下的身份账户（每个身份独立账户，切换身份不清空；监管视为关联账户）
+        self.us_halt_until = -1.0          # 美股全市场熔断（标普500 跌 7%/13%/20%）
+        self.us_halt_reason = ""
+        self.mwcb_level = 0
+        self.profiles: dict[str, Profile] = {}
+        self.active_role = "main_force"
+        self._tmp_oid = 0
+        self.profiles["main_force"] = Profile(self, "main_force", 0, user_cash)
         self.listeners: list[Callable[[dict], None]] = []
         self.index_state = []
         for sym, name, beta in INDICES:
@@ -135,23 +143,50 @@ class SimEngine:
             self._load_l0_state()
         for m in self.markets.values():
             self._build_agents(m)
-        self.derivatives = DerivativesDesk(self)
-        self.funding = FundingPressureSystem(self)
-        self.quant_sys = QuantStrategySystem(self)
-        self.role_mgr = RoleManager(self)
-        sr = getattr(self, "_saved_role", None)
-        if isinstance(sr, dict) and sr.get("role_id"):
-            from .roles import ROLES
-            rid = str(sr["role_id"])
-            if rid in ROLES:
-                self.role_mgr.role_id = rid
-                self.role_mgr.tier_index = int(sr.get("tier", 0))
-                self.role_mgr.public_fund_style = str(sr.get("public_fund_style", "equity"))
-        self.funding.configure_for_role(self.role_mgr.role_id, self.user_initial)
+        for prof in self.profiles.values():
+            prof.funding.configure_for_role(prof.role_id, prof.initial)
         self._start_day(first=True)
-        for s, h in list(self.user.holdings.items()):       # positions keep full simulation
-            if h.total > 0 and s not in self.markets and self.in_market(s):
-                self.ensure_l1(s)
+        for prof in list(self.profiles.values()):          # positions keep full simulation
+            for s, h in list(prof.account.holdings.items()):
+                if h.total > 0 and s not in self.markets and self.in_market(s):
+                    self.ensure_l1(s)
+
+    # ------------------------------------------------------------------ role accounts
+    @property
+    def prof(self) -> Profile:
+        return self.profiles[self.active_role]
+
+    def profile_of_owner(self, owner: str) -> Optional[Profile]:
+        rid = role_of(owner)
+        return self.profiles.get(rid) if rid else None
+
+    def _account_of(self, owner: str) -> Account:
+        p = self.profile_of_owner(owner)
+        return p.account if p is not None else self.prof.account
+
+    def _get_user(self) -> Account:
+        return self.prof.account
+
+    def _set_user(self, v: Account) -> None:
+        self.prof.account = v
+
+    user = property(_get_user, _set_user)
+    user_orders = property(lambda s: s.prof.orders, lambda s, v: setattr(s.prof, "orders", v))
+    user_fills = property(lambda s: s.prof.fills, lambda s, v: setattr(s.prof, "fills", v))
+    user_events = property(lambda s: s.prof.events, lambda s, v: setattr(s.prof, "events", v))
+    user_preopen = property(lambda s: s.prof.preopen, lambda s, v: setattr(s.prof, "preopen", v))
+    user_initial = property(lambda s: s.prof.initial, lambda s, v: setattr(s.prof, "initial", v))
+    derivatives = property(lambda s: s.prof.derivatives, lambda s, v: setattr(s.prof, "derivatives", v))
+    funding = property(lambda s: s.prof.funding, lambda s, v: setattr(s.prof, "funding", v))
+    quant_sys = property(lambda s: s.prof.quant_sys, lambda s, v: setattr(s.prof, "quant_sys", v))
+    role_mgr = property(lambda s: s.prof.role, lambda s, v: setattr(s.prof, "role", v))
+
+    def all_user_accounts(self) -> list[Account]:
+        return [p.account for p in self.profiles.values()]
+
+    def person_holding(self, sym: str) -> int:
+        """本人全部身份账户合计持股（一致行动/关联账户合并计算）。"""
+        return sum(p.account.h(sym).total for p in self.profiles.values() if sym in p.account.holdings)
 
     # ------------------------------------------------------------------ util
     def next_oid(self) -> int:
@@ -228,9 +263,7 @@ class SimEngine:
                 if "plan" in st and hasattr(ha, "plan"):
                     ha.plan = dict(st["plan"])
         m.agents.extend(holders)
-        ua = UserAgent(self.user, self._on_user_event)
-        m.agents.append(ua)
-        self.user_agents[m.sym] = ua
+        self._attach_user_agent(m)
         # institutions trade a small cap only now and then: scale by real institutional float holdings
         from .holders import classify
         inst_pct = sum(c["pct"] for c in classify(spec) if c["kind"] == "inst")
@@ -283,6 +316,7 @@ class SimEngine:
                 pool = NEWS_HOT
             m.news_plan.append((t, j, rng.choice(pool)))
         m.news_plan.sort()
+        self.mainforce.plan_day(m)
 
     # -------------------------------------------------------------- day cycle
     def _start_day(self, first: bool = False) -> None:
@@ -296,6 +330,7 @@ class SimEngine:
         overnight = self.rng.gauss(0.0, self.gap_frac_market * self.sigma_market * self.v_market)
         self.M = overnight
         self.regulator.new_day()
+        self.us_halt_until, self.us_halt_reason, self.mwcb_level = -1.0, "", 0
         self._dormant.clear()
         self._l0_t, self._l0_dM = 0.0, 0.0
         if self.l0 is not None:
@@ -323,6 +358,12 @@ class SimEngine:
             self._plan_day(m)
         self.emit({"type": "day", "day": self.day_index, "date": self.date})
 
+    def _attach_user_agent(self, m: StockMarket) -> UserAgent:
+        ua = UserAgent(self._account_of, self._on_user_event)
+        m.agents.append(ua)
+        self.user_agents[m.sym] = ua
+        return ua
+
     def _end_day(self) -> None:
         day_bench: dict[str, float] = {}
         for idx in self.index_state:
@@ -330,6 +371,10 @@ class SimEngine:
         for m in self.markets.values():
             bench = self._bench_for(m.spec, day_bench)
             self.regulator.end_of_day(m, bench)
+        # 龙虎榜 and person-level housekeeping need today's prices before the day rolls
+        self.regulator.end_of_day_person(day_bench)
+        self.mainforce.on_day_end()
+        for m in self.markets.values():
             m.end_day()
         if self.l0 is not None:
             self.l0.end_day()
@@ -339,14 +384,16 @@ class SimEngine:
                    "sim": True}
             idx["history"].append(bar)
             idx["prev_close"] = idx["last"]
-        self.user.roll_day()
-        for o in list(self.user_orders.values()):
-            if o["status"] in ("已报", "部成", "暂存"):
-                o["status"] = "已撤(收盘)" if o["filled"] == 0 else "部撤(收盘)"
-        deriv_res = self.derivatives.end_of_day()
-        fund_res = self.funding.end_of_day(day_bench.get("sh000300", 0.0))
-        self.quant_sys.end_of_day()
-        self.role_mgr.end_of_day(deriv_res, fund_res)
+        for prof in self.profiles.values():
+            prof.account.roll_day()
+            prof.preopen = []
+            for o in list(prof.orders.values()):
+                if o["status"] in ("已报", "部成", "暂存"):
+                    o["status"] = "已撤(收盘)" if o["filled"] == 0 else "部撤(收盘)"
+            deriv_res = prof.derivatives.end_of_day()
+            fund_res = prof.funding.end_of_day(day_bench.get("sh000300", 0.0))
+            prof.quant_sys.end_of_day()
+            prof.role.end_of_day(deriv_res, fund_res)
         self.save()
         self.emit({"type": "close", "day": self.day_index, "date": self.date})
 
@@ -363,6 +410,29 @@ class SimEngine:
         if spec.exchange == "SZ":
             return b.get("sz399001", 0.0)
         return b.get("sh000001", 0.0)
+
+    @staticmethod
+    def _bench_for_symbol(sym: str, board: str, b: dict[str, float]) -> float:
+        if board == "BSE":
+            return b.get("bj899050", 0.0)
+        if board == "STAR":
+            return b.get("sh000688", 0.0)
+        if board == "CHINEXT":
+            return b.get("sz399006", 0.0)
+        if sym.startswith("sz"):
+            return b.get("sz399001", 0.0)
+        return b.get("sh000001", 0.0)
+
+    def total_shares(self, sym: str) -> float:
+        """总股本（股）：F10 快照优先，其次全市场数据，最后用流通股本近似。"""
+        m = self.markets.get(sym)
+        if m is not None:
+            ts = (m.spec.holders or {}).get("total_shares")
+            if ts:
+                return float(ts)
+        if self.l0 is not None and sym in self.l0.index:
+            return float(self.l0.total_shares[self.l0.index[sym]])
+        return float(m.spec.float_shares) if m is not None else 0.0
 
     def next_day(self) -> None:
         if self.t < R.DAY_END:
@@ -416,15 +486,14 @@ class SimEngine:
                 self._update_indices()
             elif self.l0 is None:
                 self._update_indices()
-            self.derivatives.step(h)
-            self.quant_sys.step(h)
-            self.role_mgr.step(h)
+            step_futures_basis(self, h)
+            self._mwcb_check()
+            for prof in list(self.profiles.values()):
+                prof.quant_sys.step(h)
+                prof.role.step(h)
             remaining -= h
-            if self.user_preopen and R.phase(self.t) == "CONTINUOUS":
-                q, self.user_preopen = self.user_preopen, []
-                for sym, side, otype, price, qty, tmp_id in q:
-                    self.user_orders.pop(tmp_id, None)
-                    self.place_order(sym, side, otype, price, qty)
+            if R.phase(self.t) == "CONTINUOUS":
+                self._release_preopen()
         if self.t >= R.DAY_END:
             self._end_day()
 
@@ -460,11 +529,8 @@ class SimEngine:
                     if sym in self.l0.index:
                         self.l0.sync_from_l1(sym, m)
             self._update_indices()
-            if self.user_preopen and R.phase(self.t) == "CONTINUOUS":
-                q, self.user_preopen = self.user_preopen, []
-                for sym, side, otype, price, qty, tmp_id in q:
-                    self.user_orders.pop(tmp_id, None)
-                    self.place_order(sym, side, otype, price, qty)
+            if R.phase(self.t) == "CONTINUOUS":
+                self._release_preopen()
         # 3) Run live_secs of real continuous trading so 10-level quotes, ticks, volume, and flow are immediately alive
         if live_secs > 0:
             self.run_until(R.T_0930 + live_secs)
@@ -485,11 +551,41 @@ class SimEngine:
             speed = max(speed, 30.0)
         self.step(real_dt * speed)
 
+    def _mwcb_check(self) -> None:
+        """US market-wide circuit breakers on the S&P 500 ([US-LULD]): −7% / −13% before the last 35
+        minutes halt trading 15 minutes; −20% at any time halts for the rest of the day."""
+        spx = next((i for i in self.index_state if i["symbol"] == "usSPX"), None)
+        if spx is None or R.phase(self.t) != "CONTINUOUS":
+            return
+        drop = 1.0 - spx["last"] / spx["prev_close"]
+        for lvl, (thr, dur) in enumerate(R.MWCB_LEVELS, start=1):
+            if lvl <= self.mwcb_level or drop < thr:
+                continue
+            if dur is not None and self.t >= R.T_1500 - 35 * 60:
+                continue
+            self.mwcb_level = lvl
+            self.us_halt_until = R.DAY_END if dur is None else self.t + dur
+            self.us_halt_reason = f"标普500较前收下跌{drop:.1%}，触发第{lvl}级全市场熔断"
+            self.regulator.alerts.append({"time": R.clock_str(self.t), "symbol": "usSPX", "name": "标普500",
+                                          "kind": f"美股熔断L{lvl}", "value": f"-{drop:.1%}"})
+
+    def _release_preopen(self) -> None:
+        """9:30: orders held by the broker during 9:25-9:30 go to the exchange (every role account)."""
+        for prof in list(self.profiles.values()):
+            if not prof.preopen:
+                continue
+            q, prof.preopen = prof.preopen, []
+            for sym, side, otype, price, qty, tmp_id in q:
+                prof.orders.pop(tmp_id, None)
+                self.place_order(sym, side, otype, price, qty, role=prof.role_id)
+
     def _user_in_auction(self) -> bool:
-        if self.user_preopen:
-            return True
-        return any(o["status"] in ("已报", "部成") and o.get("date") == self.date
-                   for o in self.user_orders.values())
+        for prof in self.profiles.values():
+            if prof.preopen:
+                return True
+            if any(o["status"] in ("已报", "部成") and o.get("date") == self.date for o in prof.orders.values()):
+                return True
+        return False
 
     # ------------------------------------------------------- whole market (L0 ↔ L1)
     def _industry_moves(self, k: Optional[int], phase: str, h: float):
@@ -560,10 +656,13 @@ class SimEngine:
     def _pinned(self, sym: str) -> bool:
         if sym in self._seed_syms or self.l0 is None or sym not in self.l0.index:
             return True
-        h = self.user.holdings.get(sym)
-        if h is not None and (h.total > 0 or h.frozen > 0):
-            return True
-        if any(o["symbol"] == sym and o["status"] in ("已报", "部成", "暂存") for o in self.user_orders.values()):
+        for prof in self.profiles.values():
+            h = prof.account.holdings.get(sym)
+            if h is not None and (h.total > 0 or h.frozen > 0):
+                return True
+            if any(o["symbol"] == sym and o["status"] in ("已报", "部成", "暂存") for o in prof.orders.values()):
+                return True
+        if getattr(self, "mainforce", None) is not None and self.mainforce.active_in(sym):
             return True
         return time.monotonic() - self._focus.get(sym, 0.0) < 5.0
 
@@ -584,6 +683,9 @@ class SimEngine:
         if m is None:
             return
         self.user_agents.pop(sym, None)
+        c = self.mainforce.campaigns.get(sym)
+        if c is not None:
+            self.mainforce._sync_from_agent(m, c)
         self.l0.sync_from_l1(sym, m)
         self.l0.copy_minutes_from_l1(sym, m)
         for o in m.book.expire_all():
@@ -627,7 +729,10 @@ class SimEngine:
 
     # ------------------------------------------------------------- user side
     def _on_user_event(self, kind: str, o: Order, qty: int, price: int) -> None:
-        rec = self.user_orders.get(o.oid)
+        prof = self.profile_of_owner(o.owner)
+        if prof is None:
+            return
+        rec = prof.orders.get(o.oid)
         if rec is None:
             return
         if kind == "fill":
@@ -640,10 +745,13 @@ class SimEngine:
             fee = sum(UserAgent.fees.calc(o.side, amt * m.fx_rate))
             f = {"time": R.clock_str(m.t), "date": self.date, "oid": o.oid, "symbol": rec["symbol"],
                  "name": rec["name"], "side": rec["side"], "price": price / 100.0, "qty": qty,
-                 "amount": round(amt, 2), "fee": round(fee, 2)}
-            self.user_fills.append(f)
-            self.user_events.append({"type": "fill", **f})
-            self.role_mgr.mm_desk.on_user_fill(rec["symbol"], amt * m.fx_rate)
+                 "amount": round(amt, 2), "fee": round(fee, 2), "role": prof.role_id}
+            prof.fills.append(f)
+            if len(prof.fills) > 2000:
+                del prof.fills[:500]
+            prof.events.append({"type": "fill", **f})
+            prof.role.mm_desk.on_user_fill(rec["symbol"], amt * m.fx_rate)
+            self.regulator.on_user_fill(prof, m, o.side, qty, price)
             self.emit({"type": "user_fill", "fill": f})
         elif kind in ("cancelled", "expired", "stp_cancelled", "rejected"):
             if rec["filled"] == 0:
@@ -660,7 +768,11 @@ class SimEngine:
         elif kind == "accept":
             pass
 
-    def place_order(self, symbol: str, side: str, otype: str, price: Optional[float], qty: int) -> dict:
+    def place_order(self, symbol: str, side: str, otype: str, price: Optional[float], qty: int,
+                    role: Optional[str] = None) -> dict:
+        prof = self.profiles.get(role) if role else self.prof
+        if prof is None:
+            return {"ok": False, "err": "该身份尚未开户"}
         try:
             sym = R.normalize_symbol(symbol)
         except ValueError as e:
@@ -672,7 +784,8 @@ class SimEngine:
         otype = (otype or "LIMIT").upper()
         pc = int(round(price * 100)) if (price is not None and otype == "LIMIT") else None
         ua = self.user_agents[sym]
-        rec = {"oid": 0, "symbol": sym, "name": m.spec.name, "side": "买入" if sd == BUY else "卖出",
+        acct = prof.account
+        rec = {"oid": 0, "role": prof.role_id, "symbol": sym, "name": m.spec.name, "side": "买入" if sd == BUY else "卖出",
                "otype": otype, "otype_cn": R.ORDER_TYPES.get(otype, otype),
                "price": (pc / 100.0) if pc else None, "qty": int(qty), "filled": 0, "amount": 0.0,
                "avg_price": 0.0, "status": "已报", "time": R.clock_str(m.t), "date": self.date, "msg": ""}
@@ -681,43 +794,47 @@ class SimEngine:
                 return {"ok": False, "err": "开盘前仅接受限价委托"}
             if pc is None or pc > m.up or pc < m.dn:
                 return {"ok": False, "err": f"委托价格超出涨跌停限制 [{m.dn / 100:.2f}, {m.up / 100:.2f}]"}
-            sellable = self.user.h(sym).sellable if sd == SELL else 0
+            sellable = acct.h(sym).sellable if sd == SELL else 0
             err = R.validate_qty(m.spec.board, m.spec.exchange, sd, int(qty), sellable, False)
+            if err:
+                return {"ok": False, "err": err}
+            err = self.regulator.pre_trade(m, prof.owner, "U", sd, int(qty))
             if err:
                 return {"ok": False, "err": err}
             if sd == BUY:
                 queued_cash = sum(
                     (p or 0.0) * q * 1.0005 + UserAgent.fees.commission_min
-                    for _, s_, _, p, q, _ in self.user_preopen if s_.upper() in ("BUY", "B", "买入")
+                    for _, s_, _, p, q, _ in prof.preopen if s_.upper() in ("BUY", "B", "买入")
                 )
                 need = (pc / 100.0) * int(qty) * 1.0005 + UserAgent.fees.commission_min
-                if need + queued_cash > self.user.free_cash + 1e-6:
+                if need + queued_cash > acct.free_cash + 1e-6:
                     return {"ok": False, "err": "可用资金不足"}
             else:
                 queued_sh = sum(
-                    q for sy, s_, _, _, q, _ in self.user_preopen
+                    q for sy, s_, _, _, q, _ in prof.preopen
                     if sy == sym and s_.upper() not in ("BUY", "B", "买入")
                 )
                 if int(qty) + queued_sh > sellable:
                     return {"ok": False, "err": "可卖数量不足"}
-            rec["oid"] = -(len(self.user_preopen) + 1) - 1000 * self.day_index
+            self._tmp_oid -= 1
+            rec["oid"] = self._tmp_oid
             rec["status"] = "暂存"
             rec["msg"] = "9:25-9:30 交易所不接收申报，已暂存，9:30 自动报送"
-            self.user_orders[rec["oid"]] = rec
-            self.user_preopen.append((sym, side, otype, price, qty, rec["oid"]))
+            prof.orders[rec["oid"]] = rec
+            prof.preopen.append((sym, side, otype, price, qty, rec["oid"]))
             return {"ok": True, "order": rec}
         oid_peek = self._oid + 1
         rec["oid"] = oid_peek
-        self.user_orders[oid_peek] = rec
-        r = m.submit(ua, "U", "U", sd, otype, pc, int(qty), "user", validate_lots=True)
+        prof.orders[oid_peek] = rec
+        r = m.submit(ua, prof.owner, "U", sd, otype, pc, int(qty), "user", validate_lots=True)
         o = r.get("order")
         if not r.get("ok") or o is None:
-            self.user_orders.pop(oid_peek, None)
+            prof.orders.pop(oid_peek, None)
             return {"ok": False, "err": r.get("err", r.get("msg", "委托失败"))}
         if o.oid != oid_peek:
-            self.user_orders.pop(oid_peek, None)
+            prof.orders.pop(oid_peek, None)
             rec["oid"] = o.oid
-            self.user_orders[o.oid] = rec
+            prof.orders[o.oid] = rec
         if rec["price"] is None:
             rec["price"] = o.price / 100.0
         if r.get("msg"):
@@ -726,18 +843,27 @@ class SimEngine:
             rec["status"] = "暂存"
         return {"ok": True, "order": rec}
 
-    def cancel_order(self, oid: int) -> dict:
-        rec = self.user_orders.get(oid)
+    def cancel_order(self, oid: int, role: Optional[str] = None) -> dict:
+        prof = self.profiles.get(role) if role else self.prof
+        rec = prof.orders.get(oid) if prof is not None else None
+        if rec is None:
+            # an order of another role account (e.g. from the all-accounts order list)
+            for p2 in self.profiles.values():
+                if oid in p2.orders:
+                    prof, rec = p2, p2.orders[oid]
+                    break
         if rec is None:
             return {"ok": False, "err": "委托不存在"}
-        m = self.markets[rec["symbol"]]
+        m = self.markets.get(rec["symbol"])
+        if m is None:
+            return {"ok": False, "err": "委托已失效"}
         if rec["status"] not in ("已报", "部成", "暂存"):
             return {"ok": False, "err": "该委托当前状态不可撤"}
         # 9:25-9:30 券商暂存单尚未送至交易所，允许撤回
         if oid < 0:
-            before = len(self.user_preopen)
-            self.user_preopen = [x for x in self.user_preopen if x[5] != oid]
-            if len(self.user_preopen) < before:
+            before = len(prof.preopen)
+            prof.preopen = [x for x in prof.preopen if x[5] != oid]
+            if len(prof.preopen) < before:
                 rec["status"] = "已撤"
                 rec["msg"] = "开盘前暂存单已撤回"
                 return {"ok": True, "order": rec}
@@ -768,11 +894,8 @@ class SimEngine:
                 holder_state[s] = hs
         data = {
             "version": 2, "day_index": self.day_index, "date": self.date,
-            "user": {"cash": self.user.cash, "realized": self.user.realized_pnl, "fees": self.user.fees_paid,
-                     "initial": self.user_initial,
-                     "holdings": {s: {"old": h.old + h.new, "cost": h.cost}
-                                  for s, h in self.user.holdings.items() if h.total > 0}},
-            "fills": self.user_fills[-500:],
+            "profiles": {rid: self._profile_state(p) for rid, p in self.profiles.items()},
+            "active_role": self.active_role,
             "stocks": {s: {"prev_close": m.prev_close, "fv": m.fv, "belief": m.belief,
                            "vol_z": m.vol_z, "S_slow": m.S_slow,
                            "sim_history": [b for b in m.history if b.get("sim")][-400:]}
@@ -781,13 +904,9 @@ class SimEngine:
             "indices": {i["symbol"]: {"prev_close": i["prev_close"],
                                       "sim_history": [b for b in i["history"] if b.get("sim")][-400:]}
                         for i in self.index_state},
-            "regulator": {"ledger": self.regulator.ledger,
-                          "restrict": [[k[0], k[1], v] for k, v in self.regulator.restrict.items()],
-                          "cases": [c for c in self.regulator.cases if c["owner"] == "U"][-200:],
-                          "announcements": self.regulator.announcements[-100:],
-                          "dev_hist": self.regulator.dev_hist},
-            "role": {"role_id": self.role_mgr.role_id, "tier": self.role_mgr.tier_index,
-                     "public_fund_style": self.role_mgr.public_fund_style},
+            "regulator": self.regulator.state(),
+            "mainforce": self.mainforce.state(),
+            "live": self.live.state(),
             "watchlist": self.watchlist,
         }
         if self.l0 is not None:
@@ -817,6 +936,52 @@ class SimEngine:
             return None
         return None
 
+    @staticmethod
+    def _profile_state(p: Profile) -> dict[str, Any]:
+        u = p.account
+        return {"tier": p.tier, "initial": p.initial, "cash": u.cash, "realized": u.realized_pnl,
+                "fees": u.fees_paid, "opened_day": p.opened_day, "opened_date": p.opened_date,
+                "style": p.role.public_fund_style, "prog_reported": p.prog_reported,
+                "holdings": {s: {"old": h.old + h.new, "cost": h.cost}
+                             for s, h in u.holdings.items() if h.total > 0},
+                "fills": p.fills[-500:]}
+
+    def _restore_profiles(self, d: dict) -> None:
+        profs = d.get("profiles")
+        if not profs:                         # older save: one account under the saved role
+            u = d.get("user", {})
+            role = (d.get("role") or {}).get("role_id") or "main_force"
+            if role not in ROLE_OWNER:
+                role = "main_force"
+            profs = {role: {"tier": int((d.get("role") or {}).get("tier", 0)), "initial": u.get("initial", 1e6),
+                            "cash": u.get("cash", 1e6), "realized": u.get("realized", 0.0), "fees": u.get("fees", 0.0),
+                            "style": (d.get("role") or {}).get("public_fund_style", "equity"),
+                            "holdings": u.get("holdings", {}), "fills": d.get("fills", [])}}
+            d = dict(d, active_role=role)
+        self.profiles = {}
+        for rid, st in profs.items():
+            if rid not in ROLE_OWNER:
+                continue
+            prof = Profile(self, rid, int(st.get("tier", 0)), float(st.get("initial", 1e6)))
+            u = prof.account
+            u.cash = float(st.get("cash", u.cash))
+            u.realized_pnl = float(st.get("realized", 0.0))
+            u.fees_paid = float(st.get("fees", 0.0))
+            for s, h in st.get("holdings", {}).items():
+                x = u.h(s)
+                x.old = int(h["old"])
+                x.cost = float(h["cost"])
+            prof.fills = list(st.get("fills", []))
+            prof.opened_day = int(st.get("opened_day", 0))
+            prof.opened_date = str(st.get("opened_date", self.date))
+            prof.role.public_fund_style = str(st.get("style", "equity"))
+            prof.prog_reported = bool(st.get("prog_reported", False))
+            self.profiles[rid] = prof
+        if not self.profiles:
+            self.profiles["main_force"] = Profile(self, "main_force", 0, 1_000_000.0)
+        ar = d.get("active_role")
+        self.active_role = ar if ar in self.profiles else next(iter(self.profiles))
+
     def _apply_saved(self, d: dict) -> None:
         if d.get("watchlist"):
             self.watchlist = [s for s in d["watchlist"] if self.in_market(s) or s in self.markets]
@@ -828,17 +993,7 @@ class SimEngine:
         self.day_index = int(d.get("day_index", 0)) + 1
         self.date = _next_weekday(_dt.date.fromisoformat(d.get("date", self.date))).isoformat()
         self._saved_holders = d.get("holders_state", {})
-        self._saved_role = d.get("role")
-        u = d.get("user", {})
-        self.user.cash = float(u.get("cash", self.user.cash))
-        self.user.realized_pnl = float(u.get("realized", 0.0))
-        self.user.fees_paid = float(u.get("fees", 0.0))
-        self.user_initial = float(u.get("initial", self.user_initial))
-        for s, h in u.get("holdings", {}).items():
-            x = self.user.h(s)
-            x.old = int(h["old"])
-            x.cost = float(h["cost"])
-        self.user_fills = d.get("fills", [])
+        self._restore_profiles(d)
         for s, st in d.get("stocks", {}).items():
             m = self.markets.get(s)
             if m is None:
@@ -858,29 +1013,15 @@ class SimEngine:
                 i["prev_close"] = float(st["prev_close"])
                 i["last"] = i["prev_close"]
                 i["history"] = [b for b in i["history"] if not b.get("sim")] + st.get("sim_history", [])
-        rg = d.get("regulator", {})
-        self.regulator.ledger = {k: list(v) for k, v in rg.get("ledger", {}).items()}
-        self.regulator.restrict = {(a, b): int(c) for a, b, c in rg.get("restrict", [])}
-        self.regulator.cases = rg.get("cases", [])
-        self.regulator.announcements = rg.get("announcements", [])
-        self.regulator.dev_hist = {k: list(v) for k, v in rg.get("dev_hist", {}).items()}
+        self.regulator.load_state(d.get("regulator", {}), full=True)
+        self.mainforce.load_state(d.get("mainforce", {}))
+        self.live.load_state(d.get("live", {}))
 
     def _apply_account_only(self, d: dict) -> None:
         self._saved_holders = {}
-        self._saved_role = d.get("role")
-        u = d.get("user", {})
-        self.user.cash = float(u.get("cash", self.user.cash))
-        self.user.realized_pnl = float(u.get("realized", 0.0))
-        self.user.fees_paid = float(u.get("fees", 0.0))
-        self.user_initial = float(u.get("initial", self.user_initial))
-        for s, h in u.get("holdings", {}).items():
-            x = self.user.h(s)
-            x.old = int(h["old"])
-            x.cost = float(h["cost"])
-        self.user_fills = d.get("fills", [])
-        rg = d.get("regulator", {})
-        self.regulator.ledger = {k: list(v) for k, v in rg.get("ledger", {}).items()}
-        self.regulator.cases = rg.get("cases", [])
+        self._restore_profiles(d)
+        self.regulator.load_state(d.get("regulator", {}), full=False)
+        self.live.load_state(d.get("live", {}))
 
     def reset(self) -> None:
         p = self._l0_state_file()
@@ -897,14 +1038,47 @@ class SimEngine:
 
     # ---------------------------------------------------------- regulation
     def on_regulatory_case(self, case: dict) -> None:
-        if case["owner"] == "U":
-            self.user_events.append({"type": "regulation", **case})
+        if is_user(case["owner"]):
+            prof = self.profile_of_owner(case.get("account", "")) or self.prof
+            prof.events.append({"type": "regulation", **case})
         self.emit({"type": "regulation", "case": case})
 
     # ---------------------------------------------------------- role & workbench actions
-    def select_role(self, role_id: str, tier: int = 0, custom_cash: Optional[float] = None,
-                    quick_deploy: bool = False) -> dict[str, Any]:
-        return self.role_mgr.select_role(role_id, tier, custom_cash, quick_deploy)
+    def select_role(self, role_id: str, tier: Optional[int] = None, custom_cash: Optional[float] = None,
+                    quick_deploy: bool = False, reset: bool = False) -> dict[str, Any]:
+        """Switch to a role account (opening it on first use).
+
+        Switching never clears another role's account.  A role's own account is
+        re-opened (its positions closed out) only when asked to: reset=True,
+        a different capital tier, or quick_deploy (开户一键建仓).
+        """
+        from .roles import ROLES
+        if role_id not in ROLES:
+            return {"ok": False, "err": f"未知身份: {role_id}"}
+        tiers = ROLES[role_id]["tiers"]
+        old = self.profiles.get(role_id)
+        ti = max(0, min(len(tiers) - 1, int(tier))) if tier is not None else (old.tier if old else 0)
+        reopen = old is None or reset or quick_deploy or ti != old.tier or (custom_cash is not None and custom_cash >= 50_000)
+        if not reopen:
+            self.active_role = role_id
+            return {"ok": True, "role_id": role_id, "tier": old.tier, "capital": old.initial, "reopened": False,
+                    "msg": f"已切换到「{ROLES[role_id]['short']}」账户（各身份账户独立，持仓保留）"}
+        cap = float(custom_cash) if (custom_cash and custom_cash >= 50_000) else float(tiers[ti]["capital"])
+        if old is not None:
+            self._close_profile(old)
+        prof = Profile(self, role_id, ti, cap)
+        self.profiles[role_id] = prof
+        self.active_role = role_id
+        prof.role.open_account(quick_deploy=quick_deploy)
+        return {"ok": True, "role_id": role_id, "tier": ti, "capital": cap, "reopened": True,
+                "msg": f"「{ROLES[role_id]['short']}」账户已按{tiers[ti]['label']}开立"}
+
+    def _close_profile(self, prof: Profile) -> None:
+        """Cancel the account's resting orders before it is re-opened."""
+        for o in list(prof.orders.values()):
+            if o["status"] in ("已报", "部成", "暂存"):
+                self.cancel_order(o["oid"], role=prof.role_id)
+        prof.preopen = []
 
     def deriv_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
         d = self.derivatives
@@ -988,6 +1162,12 @@ class SimEngine:
 
     def quant_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
         qs = self.quant_sys
+        starting = (action == "preset" and payload.get("auto_start", True)) or \
+                   (action == "toggle" and payload.get("run") is not False)
+        if starting and not self.prof.prog_reported:
+            # 程序化交易管理规定（试行）：先向券商报告账户、资金、策略类型与交易软件，再进行程序化交易
+            self.prof.prog_reported = True
+            qs._log("SYS", "程序化交易报告", "已向证券公司报告：账户信息、资金规模、策略类型、交易指令执行方式、交易软件")
         if action == "preset":
             return qs.create_from_preset(str(payload.get("key", "anti_spoof_micro")), bool(payload.get("auto_start", True)))
         if action == "toggle":

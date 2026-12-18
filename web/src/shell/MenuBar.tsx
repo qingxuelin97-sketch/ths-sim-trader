@@ -57,6 +57,8 @@ export function MenuBar() {
       { label: inWatch ? '删除自选股' : '加入自选股', key: inWatch ? 'Del' : 'Ins', run: () => toggleWatch(sym) },
       SEP,
       { label: '短线精灵', run: win('shortline') },
+      { label: '龙虎榜', run: win('lhb') },
+      { label: '权益披露 / 举牌 / 公告', run: win('disclose') },
       { label: '账户总览', run: win('portfolio') },
       { label: '监管档案', run: win('review', 'debrief') },
     ]],
@@ -90,8 +92,11 @@ export function MenuBar() {
       { label: '卖出', key: 'F2', run: () => openTrade('sell') },
       { label: '撤单', key: 'F3', run: () => openTrade('cancel') },
       { label: '查询', key: 'F4', run: () => openTrade('funds') },
+      { label: '实盘交易（真实五档）', run: win('live') },
       SEP,
-      { label: '身份中心', run: win('role') },
+      { label: '规则卡', run: win('role', 'card') },
+      { label: '身份账户（切换 / 开户）', run: win('role', 'hall') },
+      { label: '身份控制台', run: win('role', 'console') },
       { label: '衍生品', run: win('deriv', 'fut') },
       { label: '融资融券', run: win('deriv', 'margin') },
       { label: '大宗交易', run: win('deriv', 'block') },
@@ -116,6 +121,8 @@ export function MenuBar() {
       { label: '跳过竞价（直接 9:30 开盘）', run: () => ctl('jump_open') },
       { label: '跑到收盘', run: () => ctl('run_to_close') },
       { label: '下一交易日', run: () => ctl('next_day') },
+      SEP,
+      { label: '主力沙盒（上帝视角）…', run: win('sandbox') },
       SEP,
       { label: '重置账户…', run: reset },
     ]],
@@ -166,7 +173,7 @@ export function MenuBar() {
         </div>
       ))}
       <div className="mb-fill" />
-      <button className="mb-role" onClick={() => openWin('role')} title="身份中心：切换身份与资金规模">
+      <button className="mb-role" onClick={() => openWin('role', 'hall')} title="身份账户：每个身份独立账户，切换不清空">
         <span className="mb-role-dot" style={{ background: role?.accent || '#E4393C' }} />
         <span>{role?.short ?? '—'}</span>
         <span className="mb-role-cap num">{role?.tier_info?.label ?? ''}</span>

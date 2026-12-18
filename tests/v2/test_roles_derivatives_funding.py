@@ -126,7 +126,9 @@ def test_four_stage_quant_lifecycle_and_market_maker():
 
     # Market maker role: starter holdings + auto_quote maintains coverage
     eng.select_role("market_maker", tier=0)
-    assert eng.user.h("sh600519").total > 0
+    # 做市义务只在科创板/北交所做市股票：开户即为做市标的配置库存
+    assert eng.role_mgr.mm_desk.symbols and all(s.startswith(("sh688", "bj")) for s in eng.role_mgr.mm_desk.symbols)
+    assert eng.user.h(eng.role_mgr.mm_desk.symbols[0]).total > 0
     assert eng.mm_action("toggle_auto", {"enabled": True})["ok"]
     eng.run_until(R.T_0930 + 300)
     mm_snap = eng.role_mgr.mm_desk.snapshot()

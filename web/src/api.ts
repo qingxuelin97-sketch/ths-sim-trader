@@ -251,6 +251,15 @@ export const api = {
   guideAction: (body: Record<string, unknown>) =>
     staticMode ? rpc<any>('guide_action', body) : post<any>('/api/guide/action', body),
 
+  /** 共享接口：本地服务器 /api/x/<method>，网页版走 Pyodide 同名方法（规则卡、身份账户、龙虎榜、实盘…） */
+  x: <T = any,>(method: string, args: Record<string, unknown> = {}, write = false): Promise<T> => {
+    if (staticMode) return rpc<T>(method, args)
+    if (write) return post<T>(`/api/x/${method}`, args)
+    const q = Object.entries(args).filter(([, v]) => v !== undefined && v !== null && v !== '')
+      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`).join('&')
+    return j<T>(q ? `/api/x/${method}?${q}` : `/api/x/${method}`)
+  },
+
   // ---------------------------------------------------------------- v4 全市场接口（缺失时降级）
   /** 报价表窗口：服务端排序 + 分页 */
   marketTable: (q: TableQuery, ctx: FallbackCtx): Promise<MarketTable> => {

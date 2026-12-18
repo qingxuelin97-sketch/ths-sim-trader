@@ -75,6 +75,9 @@ INDICES = [
     ("sh000001", "上证指数", 1.00),
     ("sz399001", "深证成指", 1.15),
     ("sh000300", "沪深300",  0.98),
+    ("sh000016", "上证50",   0.90),
+    ("sh000905", "中证500",  1.10),
+    ("sh000852", "中证1000", 1.20),
     ("sz399006", "创业板指", 1.35),
     ("sh000688", "科创50",   1.55),
     ("bj899050", "北证50",   1.65),
@@ -223,6 +226,33 @@ def _noise_frac(sym: str) -> float:
     return min(0.6, math.sqrt(max(0.0, x)))
 
 
+_F10_SHARDS: dict[int, dict] = {}
+
+
+def load_f10(sym: str) -> dict:
+    """F10 股东资料 for any A share: curated snapshot → whole-market bulk shards
+    (tools/fetch_f10_bulk.py) → in the browser the published shards → (local server) one request."""
+    from . import browser
+    if browser.in_browser():
+        return browser.remote_f10(sym)
+    k = browser.shard_of(sym)
+    sh = _F10_SHARDS.get(k)
+    if sh is None:
+        try:
+            sh = json.loads((DATA_DIR / "universe" / "f10" / f"shard_{k:02d}.json").read_text(encoding="utf-8"))
+        except Exception:
+            sh = {}
+        _F10_SHARDS[k] = sh
+    rec = sh.get(sym)
+    if rec:
+        return dict(rec)
+    try:
+        from .datafeed import fetch_f10
+        return fetch_f10(sym)
+    except Exception:
+        return {}
+
+
 def _load_holders(sym: str) -> dict:
     p = DATA_DIR / "holders" / f"{sym}.json"
     try:
@@ -286,6 +316,11 @@ def make_spec(sym: str, wm) -> Optional[StockSpec]:
         pc, sigma, adv = float(wm.pc[i]), float(wm.sigma[i]), float(wm.adv[i])
     fs = float(wm.float_shares[i])
     hold = _load_holders(sym)
+    if not hold:
+        hold = load_f10(sym)
+        if hold:
+            hold.setdefault("total_shares", float(wm.total_shares[i]))
+            hold.setdefault("float_a_shares", float(wm.float_shares[i]))
     if hold.get("float_a_shares"):
         fs = float(hold["float_a_shares"])
     fcap = fs * pc

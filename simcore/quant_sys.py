@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
 from . import rules as R
+from .regulation import TIER_CN
 from .book import BUY, SELL
 
 if TYPE_CHECKING:
@@ -315,10 +316,10 @@ class QuantStrategySystem:
             return False
         tier = self.eng.regulator.stock_tier_level(m.sym)
         if tier > st.max_surv_tier:
-            # Automatically risk-lock Lv.2+ surveillance stocks
+            # Automatically risk-lock stocks in 严重异常波动 / 停牌核查
             if tier >= 2 and m.sym not in self.locks:
                 self.locks[m.sym] = StockLock(
-                    m.sym, "RISK_LOCK", f"触发交易所 Lv.{tier} 重点监控，自动拉黑",
+                    m.sym, "RISK_LOCK", f"该股{TIER_CN.get(tier, '监管关注')}，自动拉黑",
                     self.eng.day_index + st.risk_lock_days,
                 )
             return False

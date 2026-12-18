@@ -5,6 +5,12 @@ import { isOpenOrder, useSim, type TradeTab } from '../store'
 import type { FillRec, Level, OrderRec, Position, SearchHit } from '../types'
 
 /** 交易面板（同花顺「网上股票交易」下单风格，停靠在底部，F12 显示/隐藏） */
+/** 各身份独立资金账号（与后端账户 id U.MF / U.PF … 对应） */
+const ROLE_ACCT: Record<string, string> = {
+  main_force: 'U.MF 个人', public_fund: 'U.PF 公募产品', etf_manager: 'U.ETF ETF产品',
+  quant_manager: 'U.QT 量化产品', private_hedge: 'U.HF 私募产品', market_maker: 'U.MM 做市专户',
+}
+
 export function TradePanel() {
   const { tradeOpen, tradeTab, setTradeTab, setTradeOpen, workbench, refreshTrading, refreshWorkbench, openWin } = useSim()
   const [qOpen, setQOpen] = useState(true)
@@ -19,8 +25,10 @@ export function TradePanel() {
     <div className="tp">
       <div className="tp-tb">
         <span className="tp-name">网上股票交易（模拟）</span>
-        <span className="tp-acc">资金账号：SIM-880001</span>
-        {role && <span className="tp-acc">身份：{role.short} · {role.tier_info.label}</span>}
+        <span className="tp-acc">资金账号：{role ? ROLE_ACCT[role.id] ?? 'SIM-880001' : 'SIM-880001'}</span>
+        {role && <span className="tp-acc">身份账户：{role.short} · {role.tier_info.label}</span>}
+        <button className="tp-tbb" onClick={() => openWin('role', 'hall')} title="切换身份账户（各身份独立，切换不清空）">切换账户</button>
+        <button className="tp-tbb" onClick={() => openWin('role', 'card')} title="当前身份 × 当前股票适用的规则与用量">规则卡</button>
         <span className="tp-fill" />
         <button className="tp-tbb" onClick={() => { refreshTrading(); refreshWorkbench() }}>刷新</button>
         <button className="tp-tbb" onClick={() => setTradeOpen(false)} title="隐藏交易面板 (F12)">隐藏 ▾</button>
@@ -42,7 +50,9 @@ export function TradePanel() {
               <T id="other" label="其他持仓" sub />
             </>
           )}
-          <button className="tp-node" onClick={() => openWin('role')}><span>身份中心</span></button>
+          <button className="tp-node" onClick={() => openWin('role', 'card')}><span>规则卡</span></button>
+          <button className="tp-node" onClick={() => openWin('role', 'hall')}><span>身份账户</span></button>
+          <button className="tp-node" onClick={() => openWin('live')}><span>实盘交易</span></button>
           <button className="tp-node" onClick={() => openWin('deriv', 'margin')}><span>融资融券</span></button>
           <button className="tp-node" onClick={() => openWin('deriv', 'fut')}><span>衍生品</span></button>
         </nav>
@@ -151,7 +161,7 @@ function OrderTab({ side }: { side: 'BUY' | 'SELL' }) {
       if (!isBuy && workbench.compliance.stock_pct - (estCny / eq) * 100 < floor) warn = `公募合规：卖出后股票仓位将低于 ${floor}% 底线，可在「衍生品」中用期指对冲。`
       else if (isBuy && (((pos?.value ?? 0) + estCny) / eq) * 100 > 10) warn = '双十限制：买入后单票占基金净值将超过 10%。'
     }
-    if (q.surveillance && q.surveillance.level >= 2 && isBuy) warn = `监管警示：${q.name} 处于 Lv.${q.surveillance.level} 重点监控，可能被停牌核查。`
+    if (q.surveillance && q.surveillance.level >= 2 && isBuy) warn = `监管警示：${q.name} 处于${q.surveillance.cn}状态，可能收到关注函或被停牌核查。`
   }
 
   const submit = async () => {

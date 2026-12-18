@@ -592,3 +592,20 @@ select.ot-in { padding: 0 1px; }
 .boot-bar { height: 12px; border: 1px solid #9DB6DB; background: #F4F7FB; }
 .boot-bar i { display: block; height: 100%; background: linear-gradient(#5D92EA, #2F6FDB); }
 .boot-s { display: flex; justify-content: space-between; color: #555; }
+
+/* ---- Step 2: 规则卡 / 身份账户 / 龙虎榜 / 实盘 ---- */
+.rc-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rc-fill { flex: 1; }
+.rc-tbl td { vertical-align: middle; }
+.rc-x td { background: #FAFAF5; color: #333; }
+.rcu { display: inline-flex; align-items: center; gap: 6px; width: 100%; }
+.rcu-m { flex: 1; min-width: 60px; }
+.rcu-t { width: 40px; text-align: right; color: #555; }
+.rc-legend { line-height: 1.9; }
+.rh-person { display: flex; gap: 16px; align-items: baseline; flex-wrap: wrap; padding: 4px 2px; }
+.lhb-cols { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); }
+.live-hd { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
+.live-book { max-width: 320px; }
+.live-form { display: flex; gap: 8px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
+.btn-buy { background: #E4393C; color: #fff; border-color: #C82E31; }
+.btn-sell { background: #2B7BE4; color: #fff; border-color: #1F63BF; }

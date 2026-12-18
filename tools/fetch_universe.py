@@ -382,7 +382,7 @@ def estimate(universe: list[dict], kl: dict[str, list[dict]], window: int = 120)
     return facts
 
 
-INDEX_SYMS = ["sh000001", "sz399001", "sz399006", "sh000688", "bj899050", "sh000300"]
+INDEX_SYMS = ["sh000001", "sz399001", "sz399006", "sh000688", "bj899050", "sh000300", "sh000016", "sh000905", "sh000852"]
 
 
 def fetch_indices(days: int) -> dict[str, list[dict]]:

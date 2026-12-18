@@ -723,13 +723,46 @@ class HotMoney(Agent):
 # =============================================================================
 
 class UserAgent(Agent):
+    """All of the person's role accounts in one stock (owner id → that role's Account).
+
+    Orders carry the role's own account id (U.MF / U.PF / …), so a fill settles
+    into the account that placed it; the market treats them as separate accounts
+    (no self-trade prevention between them), the regulator as 关联账户.
+    """
     cls = "U"
     fees = Fees()
 
-    def __init__(self, account: Account, on_event) -> None:
-        super().__init__(account.aid, 0.0, random.Random(0))
-        self.acct = account
+    def __init__(self, accounts, on_event) -> None:
+        super().__init__("U", 0.0, random.Random(0))
+        if isinstance(accounts, Account):
+            one = accounts
+            self._resolve = lambda owner: one
+            self.acct = one
+        else:
+            self._resolve = accounts
         self.on_event = on_event
+
+    # -- account interface: route by order owner ------------------------------------
+    def sellable(self, owner: str, sym: str) -> int:
+        return self._resolve(owner).h(sym).sellable
+
+    def reserve_buy(self, owner: str, amount: float) -> bool:
+        return self._resolve(owner).reserve_buy(amount)
+
+    def release_buy(self, owner: str, amount: float) -> None:
+        self._resolve(owner).release_buy(amount)
+
+    def reserve_sell(self, owner: str, sym: str, qty: int) -> bool:
+        return self._resolve(owner).reserve_sell(sym, qty)
+
+    def release_sell(self, owner: str, sym: str, qty: int) -> None:
+        self._resolve(owner).release_sell(sym, qty)
+
+    def settle_buy(self, owner: str, sym: str, qty: int, px: float, fee: float, reserved: float) -> None:
+        self._resolve(owner).settle_buy(sym, qty, px, fee, reserved)
+
+    def settle_sell(self, owner: str, sym: str, qty: int, px: float, fee: float) -> None:
+        self._resolve(owner).settle_sell(sym, qty, px, fee)
 
     def on_accept(self, o: Order) -> None:
         self.live[o.oid] = o
@@ -746,7 +779,11 @@ class UserAgent(Agent):
         self.on_event("fill", o, qty, price)
 
     def on_day_end(self, m: "StockMarket") -> None:
+        # accounts are rolled (T+1) once per day by the engine, not per stock
         self.live = {k: v for k, v in self.live.items() if v.oid in m.book.orders}
+
+    def on_measure(self, level: int, kind: str) -> None:
+        pass                                   # measures against the person are enforced in pre_trade
 
 
 def __getattr__(name: str):

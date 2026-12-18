@@ -1,0 +1,109 @@
+"""Shared method dispatcher for the newer endpoints.
+
+The HTTP server exposes it as GET/POST /api/x/{method}; the browser build (Pyodide
+worker) calls the same function, so every method works in both versions.
+"""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Optional
+
+from . import rules as R
+
+if TYPE_CHECKING:
+    from .engine import SimEngine
+
+
+def _sym(eng: "SimEngine", raw: Optional[str], promote: bool = True) -> Optional[str]:
+    if not raw:
+        return None
+    s = R.normalize_symbol(str(raw))
+    if s not in eng.markets and promote:
+        if eng.ensure_l1(s) is None:
+            raise ValueError("该股票不在模拟股票池中")
+    return s
+
+
+def profiles(eng: "SimEngine") -> dict[str, Any]:
+    from .roles import ROLES
+    opened = {rid: p.summary() for rid, p in eng.profiles.items()}
+    catalog = []
+    for rid, meta in ROLES.items():
+        catalog.append({"role_id": rid, "name": meta["name"], "short": meta["short"], "badge": meta["badge"],
+                        "accent": meta["accent"], "tiers": [{"tier": t["tier"], "name": t["name"], "label": t["label"],
+                                                             "capital": t["capital"]} for t in meta["tiers"]],
+                        "opened": opened.get(rid)})
+    total = sum(p["equity"] for p in opened.values())
+    return {"active": eng.active_role, "accounts": list(opened.values()), "catalog": catalog,
+            "person_equity": round(total, 2)}
+
+
+def disclosures(eng: "SimEngine") -> dict[str, Any]:
+    reg = eng.regulator
+    held: set[str] = set()
+    for p in eng.profiles.values():
+        for s, h in p.account.holdings.items():
+            if h.total > 0 and not R.is_us_symbol(s):
+                held.add(s)
+    stakes = []
+    for s in sorted(held):
+        if s not in eng.markets:
+            continue
+        info = reg.stake_info(s)
+        info.update({"symbol": s, "name": eng.markets[s].spec.name})
+        stakes.append(info)
+    stakes.sort(key=lambda x: -x["ratio_pct"])
+    return {"items": list(reversed(reg.disclosures[-100:])), "stakes": stakes}
+
+
+def announcements(eng: "SimEngine", symbol: Optional[str] = None, limit: int = 100) -> list[dict[str, Any]]:
+    out = [a for a in eng.regulator.announcements if symbol is None or a.get("symbol") == symbol]
+    return [{k: v for k, v in a.items() if not k.startswith("_")} for a in reversed(out[-limit:])]
+
+
+def call(eng: "SimEngine", method: str, a: dict[str, Any]) -> Any:
+    if method == "rulecard":
+        from . import rulecards as RC
+        return RC.build(eng, a.get("role") or None, _sym(eng, a.get("symbol")))
+    if method == "profiles":
+        return profiles(eng)
+    if method == "role_switch":
+        tier = a.get("tier")
+        r = eng.select_role(str(a.get("role_id", "")), None if tier in (None, "") else int(tier),
+                            a.get("custom_cash"), bool(a.get("quick_deploy", False)), bool(a.get("reset", False)))
+        if not r.get("ok"):
+            raise ValueError(r.get("err", "切换身份失败"))
+        return r
+    if method == "lhb":
+        return eng.regulator.lhb(a.get("date") or None)
+    if method == "disclosures":
+        return disclosures(eng)
+    if method == "stake":
+        s = _sym(eng, a.get("symbol"))
+        return eng.regulator.stake_info(s) if s else None
+    if method == "announcements":
+        s = _sym(eng, a.get("symbol"), promote=False) if a.get("symbol") else None
+        return announcements(eng, s, int(a.get("limit") or 100))
+    if method == "orders_all":
+        out = []
+        for p in eng.profiles.values():
+            for o in p.orders.values():
+                if a.get("all") or o["date"] == eng.date:
+                    out.append(dict(o, role=p.role_id))
+        out.sort(key=lambda o: (o["date"], o["time"]), reverse=True)
+        return out
+    if method == "mainforce":
+        mf = getattr(eng, "mainforce", None)
+        if mf is None:
+            raise ValueError("未知接口: mainforce")
+        return mf.public_view(_sym(eng, a.get("symbol"), promote=False) if a.get("symbol") else None)
+    if method == "sandbox":
+        mf = getattr(eng, "mainforce", None)
+        if mf is None:
+            raise ValueError("未知接口: sandbox")
+        return mf.sandbox(a)
+    if method == "live":
+        lv = getattr(eng, "live", None)
+        if lv is None:
+            raise ValueError("未知接口: live")
+        return lv.call(a)
+    raise ValueError(f"未知接口: {method}")

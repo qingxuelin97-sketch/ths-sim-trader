@@ -154,5 +154,8 @@ def test_call_auction_never_crosses_and_jump_to_open_live():
         assert q["bids"][0]["price"] < q["asks"][0]["price"]
         assert q["volume"] > 0
     nvda = V.book_l2(eng, "usNVDA")
-    assert nvda["price"] > nvda["dn_limit"] * 1.05
+    m = eng.markets["usNVDA"]
+    assert nvda["price"] > m.prev_close / 100.0 * 0.9          # no false crash on the open
+    # US has no daily limit: the band is LULD Tier 1 (5% around the 5-minute reference price)
+    assert m.luld["pct"] in (0.05, 0.10) and abs(nvda["dn_limit"] - m.luld["lo"]) < 0.011
 

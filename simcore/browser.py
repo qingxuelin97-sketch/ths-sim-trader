@@ -56,3 +56,21 @@ def remote_klines(sym: str) -> list[dict]:
     rows = sh.get(sym, [])
     return [{"time": r[0], "open": r[1], "high": r[2], "low": r[3], "close": r[4], "volume_lots": r[5],
              "turnover": r[5] * 100 * (r[1] + r[4]) / 2.0} for r in rows]
+
+
+_f10: dict[int, dict] = {}
+
+
+def remote_f10(sym: str) -> dict:
+    """F10 股东资料 (top-10 float holders, holder count) from the published shards."""
+    k = shard_of(sym)
+    sh = _f10.get(k)
+    if sh is None:
+        try:
+            from pyodide.http import open_url  # type: ignore
+            sh = json.loads(open_url(f"{_base_url()}data/f10/shard_{k:02d}.json").read())
+        except Exception:
+            sh = {}
+        _f10[k] = sh
+    return dict(sh.get(sym) or {})
+

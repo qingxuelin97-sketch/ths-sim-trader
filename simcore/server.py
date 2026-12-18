@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -270,13 +270,34 @@ def create_app(engine: Optional[SimEngine] = None, run_loop: bool = True) -> Fas
 
     @app.post("/api/role/select")
     async def api_role_select(body: dict[str, Any]) -> JSONResponse:
+        tier = body.get("tier")
         r = eng().select_role(
             str(body.get("role_id", "main_force")),
-            int(body.get("tier", 0)),
+            None if tier in (None, "") else int(tier),
             body.get("custom_cash"),
             bool(body.get("quick_deploy", False)),
+            bool(body.get("reset", False)),
         )
         return JSONResponse(r, status_code=200 if r.get("ok") else 400)
+
+    # ------------------------------------------------------------- shared dispatcher (also used by the browser build)
+    @app.api_route("/api/x/{method}", methods=["GET", "POST"])
+    async def api_x(method: str, request: Request) -> JSONResponse:
+        from . import api as API
+        args: dict[str, Any] = dict(request.query_params)
+        if request.method == "POST":
+            try:
+                body = await request.json()
+                if isinstance(body, dict):
+                    args.update(body)
+            except Exception:
+                pass
+        try:
+            res = API.call(eng(), method, args)
+        except ValueError as exc:
+            msg = str(exc)
+            return JSONResponse({"ok": False, "err": msg}, status_code=404 if msg.startswith("未知接口") else 400)
+        return JSONResponse(res)
 
     @app.post("/api/deriv/action")
     async def api_deriv_action(body: dict[str, Any]) -> JSONResponse:

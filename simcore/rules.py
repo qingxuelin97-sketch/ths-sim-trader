@@ -61,10 +61,37 @@ def _round_cents(x: Decimal) -> int:
     return int((x * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
+# --- US: Limit Up-Limit Down & market-wide circuit breakers ([US-LULD]) ------------------
+# Tier 1 = S&P 500 / Russell 1000 members and certain ETPs; every US ticker simulated here is Tier 1.
+US_TIER1 = {"NVDA", "AAPL", "TSLA", "MSFT", "AMZN", "META", "GOOGL", "SPY", "QQQ"}
+LULD_REF_WINDOW = 300.0          # reference price = average price over the preceding 5 minutes
+LULD_LIMIT_STATE_SEC = 15.0      # limit state not cleared within 15 s → trading pause
+LULD_PAUSE_SEC = 300.0           # 5-minute trading pause
+MWCB_LEVELS = ((0.07, 900.0), (0.13, 900.0), (0.20, None))   # S&P 500 decline → halt (None = rest of day)
+
+
+def luld_pct(ticker: str, ref_usd: float, t: float) -> float:
+    """LULD percentage band (Amendment 18, 2020-): no doubling at the open; in the last 25 minutes
+    doubled only for Tier 1 and for Tier 2 with a reference price ≤ $3.00."""
+    tier1 = ticker.upper() in US_TIER1
+    if ref_usd > 3.0:
+        pct = 0.05 if tier1 else 0.10
+    elif ref_usd >= 0.75:
+        pct = 0.20
+    else:
+        pct = min(0.75, 0.15 / max(0.01, ref_usd))
+    if t >= T_1500 - 25 * 60 and (tier1 or ref_usd <= 3.0):
+        pct *= 2.0
+    return pct
+
+
 def price_limits(prev_close_c: int, board: str) -> tuple[int, int]:
-    """(跌停, 涨停) in cents; US equities use a ±25% LULD protective band."""
+    """(跌停, 涨停) in cents.  US equities have no daily limit: this is only the opening LULD band
+    (Tier 1, 5% around the previous close); during the session the band follows the 5-minute
+    reference price (StockMarket._luld_update)."""
     if board == "US":
-        return max(1, int(round(prev_close_c * 0.75))), max(prev_close_c + 100, int(round(prev_close_c * 1.25)))
+        pct = 0.05 if prev_close_c > 300 else 0.20
+        return max(1, int(round(prev_close_c * (1 - pct)))), max(prev_close_c + 1, int(round(prev_close_c * (1 + pct))))
     pc = Decimal(prev_close_c) / 100
     pct = Decimal(str(LIMIT_PCT[board]))
     up = _round_cents(pc * (1 + pct))
@@ -97,13 +124,10 @@ def price_cage(side: int, board: str, best_bid: Optional[int], best_ask: Optiona
                last: Optional[int], prev_close: int) -> tuple[int, int]:
     """Return allowed [lo, hi] (cents) for a limit order in continuous trading.
 
-    主板/创业板/科创板：±2% 或 ±10 ticks；北交所 ±5%；美股无笼子限制（LULD ±10% 波动保护带）。
+    主板/创业板/科创板：±2% 或 ±10 ticks；北交所 ±5%；美股没有价格笼子（只受 LULD 价格带约束）。
     """
     if board == "US":
-        bench = (best_ask or best_bid or last or prev_close) if side == BUY else (best_bid or best_ask or last or prev_close)
-        if side == BUY:
-            return 1, max(int(bench * 1.15), bench + 50)
-        return max(1, min(int(bench * 0.85), bench - 50)), 10 ** 12
+        return 1, 10 ** 12
     pct = Decimal("0.05") if board == "BSE" else Decimal("0.02")
     if side == BUY:
         bench = best_ask or best_bid or last or prev_close

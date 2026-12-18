@@ -458,11 +458,10 @@ function ProfilePane({ profile, q }: { profile: Profile | null; q: Quote | null 
           <div className="fl-h">异动监管</div>
           <table className="ip-kv num">
             <tbody>
-              <tr><td className="g-k">监管等级</td><td className={surv.level >= 2 ? 'up' : ''}>Lv.{surv.level} {surv.cn}</td></tr>
+              <tr><td className="g-k">监管状态</td><td className={surv.level >= 2 ? 'up' : ''}>{surv.cn}</td></tr>
               {surv.reason && <tr><td className="g-k">原因</td><td>{surv.reason}</td></tr>}
               {r && r.board !== 'US' && <tr><td className="g-k">3日偏离</td><td>{fmt.pp(r.c3)}（阈值 {fmt.pp(r.thr3)}，余量 {fmt.pp(r.headroom_3d)}）</td></tr>}
               {r && r.board !== 'US' && <tr><td className="g-k">10日偏离</td><td>{fmt.pp(r.c10)}（余量 {fmt.pp(r.headroom_10d)}）</td></tr>}
-              {surv.daily_buy_cap && <tr><td className="g-k">单户限买</td><td>{fmt.int(surv.daily_buy_cap)} 股/日</td></tr>}
             </tbody>
           </table>
         </>

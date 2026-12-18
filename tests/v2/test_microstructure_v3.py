@@ -58,11 +58,13 @@ def test_adversarial_retail_types_and_wolf_crying_trust(engine_factory):
     assert ret.trust < 0.9
 
 
-def test_five_level_stock_surveillance_escalation():
+def test_real_stock_level_measures_replace_five_levels():
+    """异常波动 → 严重异常波动（主板 10 日内 3 次同向）→ 核查公告/可能停牌核查；不再有编造的
+    “Lv.5 单户限买 30 万股”，暂停融资买入只由融资余额 25% 规则触发。"""
     eng = SimpleNamespace(day_index=0)
     reg = Regulator(eng)
     pc = 1000
-    levels_seen = []
+    kinds, levels_seen = [], []
     for d in range(12):
         eng.day_index = d
         last = int(round(pc * 1.10))
@@ -71,8 +73,15 @@ def test_five_level_stock_surveillance_escalation():
             spec=SimpleNamespace(board="MAIN", name="测试妖股"), date=f"2026-12-{10 + d:02d}",
         )
         ann = reg.end_of_day(m, 0.0)
-        if ann and ann.get("level"):
+        if ann:
+            kinds.append(ann["kind"])
             levels_seen.append(ann["level"])
         pc = last
-    assert 1 in levels_seen and (2 in levels_seen or 3 in levels_seen) and 4 in levels_seen
-    assert reg.stock_tier_info("sz000721")["margin_banned"] is True
+    assert "异常波动" in kinds and "严重异常波动" in kinds
+    assert 1 in levels_seen and (2 in levels_seen or 3 in levels_seen)
+    assert max(levels_seen) <= 3
+    info = reg.stock_tier_info("sz000721")
+    assert info["daily_buy_cap"] is None                       # 编造的单户限买已删除
+    assert info["margin_banned"] is False                      # 价格异动本身不暂停融资
+    sev = next(a for a in reg.announcements if a["kind"] == "严重异常波动")
+    assert "核查" in sev["detail"]

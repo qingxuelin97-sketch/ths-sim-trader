@@ -44,6 +44,7 @@ from simcore import rules as R
 from simcore import views as V
 from simcore import chips as CH
 from simcore import evidence as ev
+from simcore import api as API
 from simcore.engine import SimEngine
 from simcore.retail import RetailPopulation
 from simcore.agents import HotMoney, Institution, QuantAlpha, QuantMM, UserAgent, lot_of, round_lots
@@ -109,9 +110,7 @@ def _web_build_agents(self, m):
         cash = min(2e8, max(2e7, 0.005 * float_cap)) * rng.uniform(0.6, 1.4)
         m.agents.append(HotMoney(f"H{k + 1}.{spec.code}", m, random.Random(rng.random()), cash))
     m.agents.extend(build_holders(m, random.Random(rng.random()), dist))
-    ua = UserAgent(self.user, self._on_user_event)
-    m.agents.append(ua)
-    self.user_agents[m.sym] = ua
+    self._attach_user_agent(m)
     inst_pct = sum(c["pct"] for c in classify(spec) if c["kind"] == "inst")
     inst_scale = {"large": 1.0, "mid": 0.8, "small": 0.4}[spec.style] * (0.6 if inst_pct < 2.0 else 1.0)
     m.calib = {"g": g, "n_retail": n_r, "h0_c": h0, "shares_target": (sR, sQ, sI, sH),
@@ -303,8 +302,9 @@ def handle_rpc(method, args_json):
             sym = _sym(a["symbol"]) if a.get("symbol") else None
             res = V.workbench(_eng, sym)
         elif method == "role_select":
-            r = _eng.select_role(str(a.get("role_id", "main_force")), int(a.get("tier", 0)),
-                                 a.get("custom_cash"), bool(a.get("quick_deploy", False)))
+            tier = a.get("tier")
+            r = _eng.select_role(str(a.get("role_id", "main_force")), None if tier in (None, "") else int(tier),
+                                 a.get("custom_cash"), bool(a.get("quick_deploy", False)), bool(a.get("reset", False)))
             if not r.get("ok"):
                 return json.dumps({"ok": False, "err": r.get("err", "切换角色失败")}, ensure_ascii=False)
             res = r
@@ -357,7 +357,7 @@ def handle_rpc(method, args_json):
             s = _sym(a.get("symbol") or a.get("s") or "")
             res = V.book_l2(_eng, s)
         else:
-            raise ValueError(f"未知接口: {method}")
+            res = API.call(_eng, method, a)
         return json.dumps({"ok": True, "data": res}, ensure_ascii=False)
     except Exception as exc:
         return json.dumps({"ok": False, "err": str(exc)}, ensure_ascii=False)

@@ -54,6 +54,11 @@ jobs:
         timeout-minutes: 30
         run: python tools/fetch_universe.py --workers 8
 
+      - name: Refresh F10 股东资料 of the whole market (falls back to the committed snapshot)
+        continue-on-error: true
+        timeout-minutes: 10
+        run: python tools/fetch_f10_bulk.py
+
       - name: Build site and static runtime data
         run: |
           cd web

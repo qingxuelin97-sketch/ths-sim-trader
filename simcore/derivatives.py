@@ -50,12 +50,16 @@ def bs_option(spot: float, strike: float, t_years: float, sigma: float,
 # Contract specs & ETF baskets
 # ---------------------------------------------------------------------------
 
+# 中金所股指期货：IF 沪深300、IH 上证50 合约乘数 300 元/点，IC 中证500、IM 中证1000 为 200 元/点；
+# 每日涨跌停板 ±10%（上一交易日结算价），T+0。保证金为期货公司常见收取水平（示例，交易所最低标准以中金所通知为准）。
 FUTURE_SPECS = {
     "IF": {"name": "沪深300股指期货", "index": "sh000300", "mult": 300.0, "margin": 0.12, "currency": "CNY", "fx": 1.0},
-    "IC": {"name": "深证/中盘股指期货", "index": "sz399001", "mult": 200.0, "margin": 0.14, "currency": "CNY", "fx": 1.0},
-    "IM": {"name": "科创创业成长期货", "index": "sz399006", "mult": 200.0, "margin": 0.15, "currency": "CNY", "fx": 1.0},
+    "IH": {"name": "上证50股指期货", "index": "sh000016", "mult": 300.0, "margin": 0.12, "currency": "CNY", "fx": 1.0},
+    "IC": {"name": "中证500股指期货", "index": "sh000905", "mult": 200.0, "margin": 0.14, "currency": "CNY", "fx": 1.0},
+    "IM": {"name": "中证1000股指期货", "index": "sh000852", "mult": 200.0, "margin": 0.15, "currency": "CNY", "fx": 1.0},
     "ES": {"name": "标普500迷你期货", "index": "usSPX",    "mult": 50.0,  "margin": 0.10, "currency": "USD", "fx": R.USD_CNY_FX},
 }
+FUTURE_LIMIT_PCT = 0.10
 
 ETF_BASKETS = {
     "ETF_HS300": {
@@ -124,7 +128,6 @@ class DerivativesDesk:
         self.eng = eng
         self._opt_seq = 0
         self.futures: dict[str, FuturePos] = {}
-        self.basis_pct: dict[str, float] = {"IF": -0.004, "IC": -0.008, "IM": -0.011, "ES": 0.001}
         self.options: dict[int, OptionPos] = {}
         self.shorts: dict[str, ShortPos] = {}
         self.margin_loan: float = 0.0          # 融资余额 (CNY)
@@ -161,15 +164,14 @@ class DerivativesDesk:
             del self.log[0]
 
     # ------------------------------------------------------------ step / EOD
+    @property
+    def basis_pct(self) -> dict[str, float]:
+        """Futures basis is a market quantity shared by every account (stepped once by the engine)."""
+        return self.eng.fut_basis
+
     def step(self, dt: float) -> None:
-        # Evolve futures basis via gentle OU mean-reversion (discounts widen slightly in market dips)
-        a = math.exp(-dt / 1800.0)
-        mkt_dip = min(0.0, self.eng.M)
-        for code, target in (("IF", -0.0035), ("IC", -0.0075), ("IM", -0.0105), ("ES", 0.001)):
-            tgt = target + 0.25 * mkt_dip
-            cur = self.basis_pct.get(code, target)
-            noise = self.eng.rng.gauss(0.0, 0.00025 * math.sqrt(max(0.0, dt / 60.0)))
-            self.basis_pct[code] = max(-0.04, min(0.02, cur * a + tgt * (1.0 - a) + noise))
+        pass
+
 
     def end_of_day(self) -> dict[str, Any]:
         """Settle daily carry: repo/bond/CB/lending yields, margin/short interest, option expiry, ETF tracking."""
@@ -744,3 +746,15 @@ class DerivativesDesk:
             "etf": self.etf_metrics(),
             "log": list(reversed(self.log[-20:])),
         }
+
+
+def step_futures_basis(eng: "SimEngine", dt: float) -> None:
+    """Evolve the shared futures basis (OU mean reversion; discounts widen in market dips)."""
+    a = math.exp(-dt / 1800.0)
+    mkt_dip = min(0.0, eng.M)
+    b = eng.fut_basis
+    for code, target in (("IF", -0.0035), ("IH", -0.002), ("IC", -0.0075), ("IM", -0.0105), ("ES", 0.001)):
+        tgt = target + 0.25 * mkt_dip
+        cur = b.get(code, target)
+        noise = eng.rng.gauss(0.0, 0.00025 * math.sqrt(max(0.0, dt / 60.0)))
+        b[code] = max(-0.04, min(0.02, cur * a + tgt * (1.0 - a) + noise))

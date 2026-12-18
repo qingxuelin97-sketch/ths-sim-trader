@@ -6,6 +6,8 @@
 2. data/klines/shard_XX.json — real daily K of every A share (from data/universe/klines),
    split into 64 shards (simcore.browser.shard_of); the browser reads a shard when a stock is
    promoted to full simulation.
+3. data/f10/shard_XX.json — F10 股东资料 of every A share (top-10 float holders, holder count;
+   from data/universe/f10, tools/fetch_f10_bulk.py); read by simcore.browser.remote_f10.
 
 Usage:  python tools/build_pages_bundle.py [--out simcore/static/sim-bundle.json] [--klines DIR] [--days 160]
 """
@@ -76,14 +78,33 @@ def build_kline_shards(out_dir: Path, days: int) -> None:
     print(f"Wrote {N_SHARDS} kline shards for {n} stocks to {out_dir} ({total / 1e6:.1f} MB)")
 
 
+def copy_f10_shards(out_dir: Path) -> None:
+    src = ROOT / "data" / "universe" / "f10"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    n, total = 0, 0
+    for k in range(N_SHARDS):
+        p = src / f"shard_{k:02d}.json"
+        try:
+            sh = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            sh = {}
+        n += len(sh)
+        f = out_dir / f"shard_{k:02d}.json"
+        f.write_text(json.dumps(sh, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        total += f.stat().st_size
+    print(f"Wrote {N_SHARDS} F10 shards for {n} stocks to {out_dir} ({total / 1e6:.1f} MB)")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=str(ROOT / "simcore" / "static" / "sim-bundle.json"))
     ap.add_argument("--klines", default=str(ROOT / "simcore" / "static" / "data" / "klines"))
+    ap.add_argument("--f10", default=None, help="output dir of the F10 shards (default: <klines>/../f10)")
     ap.add_argument("--days", type=int, default=160, help="daily bars per stock in the shards")
     args = ap.parse_args()
     build_bundle(Path(args.out))
     build_kline_shards(Path(args.klines), args.days)
+    copy_f10_shards(Path(args.f10) if args.f10 else Path(args.klines).parent / "f10")
 
 
 if __name__ == "__main__":

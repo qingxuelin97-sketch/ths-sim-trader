@@ -84,7 +84,7 @@ const Row = memo(function Row({ r, idx, sel, widths, lefts, held }: {
         return (
           <td key={c.k} className={`${c.left ? 'l ' : ''}${k}${stick}`} style={style}>
             {txt}
-            {c.k === 'name' && (r.surv_level ?? 0) >= 2 && <i className="nm-tag" title={`监管 Lv.${r.surv_level}`}>监</i>}
+            {c.k === 'name' && (r.surv_level ?? 0) >= 2 && <i className="nm-tag" title={(r.surv_level ?? 0) >= 3 ? '停牌核查' : '严重异常波动 · 重点监控'}>监</i>}
             {c.k === 'name' && held && <i className="nm-tag hold" title="持仓">持</i>}
             {c.k === 'name' && r.suspended && <i className="nm-tag halt">停</i>}
           </td>

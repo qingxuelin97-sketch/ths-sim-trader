@@ -482,6 +482,20 @@ class IndexBook:
         else:
             self.defs["sh000300"] = (top(~st & ((b == "MAIN") | (b == "STAR") | (b == "CHINEXT")), 300),
                                      wm.float_shares, True)
+        # 上证50 / 中证500 / 中证1000：官方名单按日均总市值与成交额选样，这里用总市值排名近似（标注为近似）
+        tcap = wm.total_shares * wm.pc
+        big = ~st & ~young & ((b == "MAIN") | (b == "STAR") | (b == "CHINEXT"))
+        order = np.where(big)[0][np.argsort(-tcap[np.where(big)[0]])]
+        hs300_mask = self.defs["sh000300"][0]
+        rest = [i for i in order if not hs300_mask[i]]
+
+        def mask_of(ix: list) -> np.ndarray:
+            out = np.zeros(n, dtype=bool)
+            out[np.array(ix, dtype=int)] = True if len(ix) else False
+            return out
+        self.defs["sh000016"] = (top((ex == "SH") & big, 50), wm.float_shares, True)
+        self.defs["sh000905"] = (mask_of(rest[:500]), wm.float_shares, True)
+        self.defs["sh000852"] = (mask_of(rest[500:1500]), wm.float_shares, True)
         self._base: dict[str, float] = {}
         self.roll()
 

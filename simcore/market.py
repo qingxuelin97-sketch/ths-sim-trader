@@ -37,8 +37,8 @@ if TYPE_CHECKING:
     from .agents import Agent
     from .engine import SimEngine
 
-CLASSES = ("R", "Q", "I", "H", "G", "U")
-CLASS_CN = {"R": "散户", "Q": "量化", "I": "机构", "H": "游资", "G": "产业资本/股东", "U": "本账户"}
+CLASSES = ("R", "Q", "I", "H", "G", "M", "U")
+CLASS_CN = {"R": "散户", "Q": "量化", "I": "机构", "H": "游资", "G": "产业资本/股东", "M": "主力", "U": "本账户"}
 
 
 def size_bucket(amount: float) -> str:
@@ -409,7 +409,39 @@ class StockMarket:
             return "该股票停牌中"
         if self.phase == "CLOSED":
             return "已收盘，不接受申报"
+        if self.is_us:
+            hu = max(getattr(self, "halt_until", -1.0), getattr(self.eng, "us_halt_until", -1.0))
+            if self.t < hu:
+                why = getattr(self.eng, "us_halt_reason", "") if getattr(self.eng, "us_halt_until", -1.0) >= hu \
+                    else "LULD 价格带触发 5 分钟交易暂停"
+                return f"美股交易暂停中（{why}），{R.clock_str(hu)} 恢复"
         return None
+
+    def _luld_update(self) -> None:
+        """US: price band around the 5-minute average price; a limit state that lasts 15 s pauses trading 5 min."""
+        t = self.t
+        if t - getattr(self, "_luld_t", -1e9) < 5.0:
+            return
+        self._luld_t = t
+        pts = [mid for tt, mid in self.mid_hist if t - tt <= R.LULD_REF_WINDOW]
+        ref = sum(pts) / len(pts) if pts else float(self.last or self.prev_close)
+        pct = R.luld_pct(self.spec.code, ref / 100.0, t)
+        self.dn = max(1, int(round(ref * (1 - pct))))
+        self.up = max(self.dn + 1, int(round(ref * (1 + pct))))
+        self.luld = {"ref": round(ref / 100.0, 2), "pct": pct, "lo": self.dn / 100.0, "hi": self.up / 100.0}
+        b, a = self.book.best_bid(), self.book.best_ask()
+        at_band = (b is not None and b >= self.up) or (a is not None and a <= self.dn)
+        if at_band:
+            since = getattr(self, "_limit_state_since", None)
+            if since is None:
+                self._limit_state_since = t
+            elif t - since >= R.LULD_LIMIT_STATE_SEC and t >= getattr(self, "halt_until", -1.0):
+                self.halt_until = t + R.LULD_PAUSE_SEC
+                self._limit_state_since = None
+                self.eng.regulator.alerts.append({"time": R.clock_str(t), "symbol": self.sym, "name": self.spec.name,
+                                                  "kind": "LULD交易暂停", "value": f"{pct:.0%}价格带"})
+        else:
+            self._limit_state_since = None
 
     def submit(self, agent: "Agent", owner: str, cls: str, side: int, otype: str, price: Optional[int],
                qty: int, tag: str = "", validate_lots: bool = False) -> dict[str, Any]:
@@ -806,6 +838,8 @@ class StockMarket:
             self.vol_marks.append((self.t, self.volume))
             if self.book.best_bid() == self.up:
                 self.seal_hist.append((self.t, self.book.qty_at(BUY, self.up)))
+        if self.is_us and self.phase == "CONTINUOUS":
+            self._luld_update()
         self.eng.regulator.on_step(self)
 
     # ------------------------------------------------------------------ news
