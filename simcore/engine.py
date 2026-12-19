@@ -566,6 +566,7 @@ class SimEngine:
                 if prof.alert_rules:
                     from .price_alerts import evaluate
                     evaluate(self, prof)
+                prof.get_guard().step()
             remaining -= h
             if R.phase(self.t) == "CONTINUOUS":
                 self._release_preopen()
@@ -940,6 +941,18 @@ class SimEngine:
             f["sequence"] = entry["id"]
             if rec.get("strategy"):
                 f["strategy"] = rec["strategy"]
+            # 成交明细：主动/被动/集合竞价，费用拆分，下单时盘口中间价（成本分析用）
+            f["liq"] = "auction" if m.in_auction else ("taker" if m.aggressor is o else "maker")
+            _c, stamp, transfer = UserAgent.fees.calc(o.side, amt * m.fx_rate, is_us=m.is_us)
+            f["stamp"], f["transfer"] = round(stamp, 2), round(transfer, 2)
+            f["commission"] = round(max(0.0, fee - stamp - transfer), 2)
+            if rec.get("arrival"):
+                f["arrival"] = rec["arrival"]
+            f["day"] = self.day_index
+            f["t"] = round(m.t, 1)
+            prof.audit("成交", f"{rec['side']} {rec['name']} {qty} 股 @ {price / 100.0:.2f}，费用 {fee:.2f} 元"
+                       f"（{ {'auction': '集合竞价', 'taker': '主动成交', 'maker': '被动成交'}[f['liq']] }）",
+                       rec["symbol"], o.oid)
             prof.quant_sys.on_execution(rec, qty, price * m.fx_rate / 100.0, fee)
             prof.get_career().on_fill(rec, qty, price, m)
             if not m.is_us:
@@ -956,6 +969,12 @@ class SimEngine:
                 rec["status"] = {"expired": "已撤(收盘)", "rejected": "废单"}.get(kind, "已撤")
             elif rec["filled"] < rec["qty"]:
                 rec["status"] = "部撤"
+            rec["done_t"] = round(self.markets[rec["symbol"]].t, 1)
+            what = {"cancelled": "撤单成功", "expired": "收盘未成交部分自动撤销", "stp_cancelled": "防自成交撤销",
+                    "rejected": "交易所废单"}[kind]
+            prof.audit("撤单" if kind != "rejected" else "废单",
+                       f"{what}：{rec['side']} {rec['name']} 已成 {rec['filled']}/{rec['qty']} 股", rec["symbol"], o.oid,
+                       level="警告" if kind in ("rejected", "stp_cancelled") else "信息")
             self.emit({"type": "user_order", "order": rec})
         elif kind == "filled":
             rec["status"] = "已成"
@@ -968,6 +987,24 @@ class SimEngine:
 
     def place_order(self, symbol: str, side: str, otype: str, price: Optional[float], qty: int,
                     role: Optional[str] = None, *, strategy: Optional[str] = None) -> dict:
+        r = self._place_order(symbol, side, otype, price, qty, role, strategy=strategy)
+        prof = self.profiles.get(role) if role else self.prof
+        if prof is not None:
+            sd = "买入" if str(side).upper() in ("BUY", "B", "买入") else "卖出"
+            how = f"{R.ORDER_TYPES.get((otype or 'LIMIT').upper(), otype)}" + (f" {price:.2f}" if price else "")
+            tag = f"（{strategy}）" if strategy else ""
+            if r.get("ok"):
+                rec = r["order"]
+                prof.get_guard().note_order()
+                prof.audit("委托", f"{sd} {rec['name']} {qty} 股 {how}{tag}" + (f"；{rec['msg']}" if rec.get("msg") else ""),
+                           rec["symbol"], rec["oid"])
+            else:
+                prof.audit(r.pop("blocked_by", "拒单"), f"{sd} {symbol} {qty} 股 {how}{tag} 未报出：{r.get('err', '')}",
+                           str(symbol), level="警告")
+        return r
+
+    def _place_order(self, symbol: str, side: str, otype: str, price: Optional[float], qty: int,
+                     role: Optional[str] = None, *, strategy: Optional[str] = None) -> dict:
         prof = self.profiles.get(role) if role else self.prof
         if prof is None:
             return {"ok": False, "err": "该身份尚未开户"}
@@ -983,10 +1020,13 @@ class SimEngine:
         if price is not None and (not math.isfinite(price) or price <= 0):
             return {"ok": False, "err": "委托价必须是有效正数"}
         sd = BUY if side.upper() in ("BUY", "B", "买入") else SELL
+        why = prof.get_guard().check_order(sym, side, int(qty), reduces=(sd == SELL))
+        if why:
+            return {"ok": False, "err": why, "blocked_by": "熔断"}
         why = prof.get_career().check_order(sym, side, int(qty), price) or \
             self.get_control().check_order(prof, sym, side, int(qty))
         if why:
-            return {"ok": False, "err": why}
+            return {"ok": False, "err": why, "blocked_by": "风控拦截"}
         otype = (otype or "LIMIT").upper()
         pc = int(round(price * 100)) if (price is not None and otype == "LIMIT") else None
         ua = self.user_agents[sym]
@@ -995,6 +1035,10 @@ class SimEngine:
                "otype": otype, "otype_cn": R.ORDER_TYPES.get(otype, otype),
                "price": (pc / 100.0) if pc else None, "qty": int(qty), "filled": 0, "amount": 0.0,
                "avg_price": 0.0, "status": "已报", "time": R.clock_str(m.t), "date": self.date, "msg": ""}
+        bb, ba = m.book.best_bid(), m.book.best_ask()
+        mid = (bb + ba) / 2 if bb and ba else (bb or ba or m.last_or_prev())
+        rec["arrival"] = round(mid / 100.0, 4)      # 下单时盘口中间价（执行落差的基准）
+        rec["t"], rec["day"] = round(m.t, 1), self.day_index
         if strategy:
             rec["strategy"] = strategy  # must precede synchronous fills in m.submit
         if m.phase == "PRE_OPEN":
@@ -1097,6 +1141,7 @@ class SimEngine:
         if not m.cancel(oid):
             ph = R.PHASE_CN.get(m.phase, m.phase)
             return {"ok": False, "err": f"{ph}阶段不接受撤单" if m.phase != "CONTINUOUS" else "撤单失败"}
+        prof.get_guard().note_order()
         return {"ok": True, "order": rec}
 
     # ------------------------------------------------------------ persistence
@@ -1216,6 +1261,8 @@ class SimEngine:
         if is_user(case["owner"]):
             prof = self.profile_of_owner(case.get("account", "")) or self.prof
             prof.events.append({"type": "regulation", **case})
+            prof.audit("监管", f"{case.get('name', '')} {case['kind']}：{case.get('detail', '')}；措施：{case.get('measure', '')}"
+                       + (f"（依据：{case['basis']}）" if case.get("basis") else ""), case.get("symbol", ""), level="警告")
         self.emit({"type": "regulation", "case": case})
 
     # ---------------------------------------------------------- role & workbench actions

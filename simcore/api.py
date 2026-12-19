@@ -60,7 +60,48 @@ def announcements(eng: "SimEngine", symbol: Optional[str] = None, limit: int = 1
     return [{k: v for k, v in a.items() if not k.startswith("_")} for a in reversed(out[-limit:])]
 
 
+def _account(eng: "SimEngine", a: dict[str, Any]):
+    role = a.get("role")
+    prof = eng.profiles.get(role) if role else eng.prof
+    if prof is None:
+        raise ValueError("该身份尚未开户")
+    return prof
+
+
 def call(eng: "SimEngine", method: str, a: dict[str, Any]) -> Any:
+    if method == "risk":
+        prof = _account(eng, a)
+        g = prof.get_guard()
+        action = str(a.get("action", "status"))
+        if action == "config":
+            return g.configure(a)
+        if action == "stop":
+            return g.emergency_stop()
+        if action == "reset":
+            return g.reset()
+        return g.snapshot()
+    if method == "stress":
+        from .stress import run
+        shocks = a.get("shocks")
+        if isinstance(shocks, str):
+            shocks = [float(x) / 100 for x in shocks.split(",") if x.strip()]
+        elif isinstance(shocks, list):
+            shocks = [float(x) / 100 for x in shocks]
+        if shocks and not all(-0.5 <= x <= 0.5 for x in shocks):
+            raise ValueError("冲击幅度应在 -50% 至 50% 之间")
+        return run(eng, _account(eng, a), shocks or None)
+    if method in ("journal", "tca", "compliance", "audit", "export"):
+        from . import reports
+        prof = _account(eng, a)
+        if method == "journal":
+            return reports.journal(eng, prof)
+        if method == "tca":
+            return reports.tca(eng, prof)
+        if method == "compliance":
+            return reports.compliance(eng, prof)
+        if method == "audit":
+            return reports.audit(prof, a.get("kind") or None, a.get("symbol") or None, int(a.get("limit", 500)))
+        return reports.export(eng, prof, str(a.get("kind", "fills")))
     if method in ("trainer", "alerts"):
         if a.get("role") and a.get("role") != eng.active_role:
             raise ValueError("身份已切换，请刷新后再操作")

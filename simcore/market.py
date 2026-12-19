@@ -677,6 +677,13 @@ class StockMarket:
 
     # ------------------------------------------------------------- settlement
     def _on_fills(self, fills: list[Fill], aggressor: Optional[Order]) -> None:
+        self.aggressor = aggressor          # read by the engine to tell taker from maker fills
+        try:
+            self._on_fills_inner(fills, aggressor)
+        finally:
+            self.aggressor = None
+
+    def _on_fills_inner(self, fills: list[Fill], aggressor: Optional[Order]) -> None:
         agg_amt = 0.0
         fx = self.fx_rate
         for f in fills:
@@ -778,7 +785,17 @@ class StockMarket:
         row[5] += fill.price * fill.qty
 
     # ------------------------------------------------------------- auctions
+    aggressor: Optional[Order] = None
+    in_auction = False
+
     def _auction(self, final: bool) -> None:
+        self.in_auction = True
+        try:
+            self._auction_inner(final)
+        finally:
+            self.in_auction = False
+
+    def _auction_inner(self, final: bool) -> None:
         ref = self.prev_close if self.open is None else (self.last or self.prev_close)
         price, vol, imb = self.book.auction_equilibrium(ref, self.dn, self.up)
         self.auction_indicative = (price, vol, imb)

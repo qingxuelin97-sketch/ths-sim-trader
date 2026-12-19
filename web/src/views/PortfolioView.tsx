@@ -4,8 +4,11 @@ import { Group, Tabs } from '../shell/Dialogs'
 import { isOpenOrder, useSim } from '../store'
 import { KV } from './ProDeskView'
 import { StatementView } from './StatementView'
+import { AuditTab, ComplianceTab, ExportBar, JournalTab, TcaTab } from './AccountReports'
+import { RiskTab, StressTab } from './RiskViews'
 
-type PTab = 'holdings' | 'orders' | 'fills' | 'nonspot' | 'ledger' | 'performance'
+type PTab = 'holdings' | 'orders' | 'fills' | 'nonspot' | 'ledger' | 'performance' | 'journal' | 'tca' | 'compliance' | 'audit' | 'risk' | 'stress'
+const PTABS = ['holdings', 'orders', 'fills', 'nonspot', 'ledger', 'performance', 'journal', 'tca', 'compliance', 'audit', 'risk', 'stress']
 
 /** 账户总览（组合）：资产结构、股票持仓可卖状态、委托、成交、衍生品与固收 */
 export function PortfolioView({ tab, onTab }: { tab?: string; onTab: (t: string) => void }) {
@@ -13,7 +16,7 @@ export function PortfolioView({ tab, onTab }: { tab?: string; onTab: (t: string)
     account, workbench, rowMap, orders, fills, openTrade, openStock, openWin, toast, alert, confirm, refreshTrading,
   } = useSim()
   const [filter, setFilter] = useState<'all' | 'sellable' | 'locked'>('all')
-  const t = (['holdings', 'orders', 'fills', 'nonspot', 'ledger', 'performance'].includes(tab ?? '') ? tab : 'holdings') as PTab
+  const t = (PTABS.includes(tab ?? '') ? tab : 'holdings') as PTab
   const positions = useMemo(() => (account?.positions ?? []).filter((p) => p.total > 0), [account])
   const shown = positions.filter((p) => (filter === 'sellable' ? p.sellable > 0 : filter === 'locked' ? p.locked > 0 || p.sellable === 0 : true))
   const open = orders.filter(isOpenOrder)
@@ -54,8 +57,15 @@ export function PortfolioView({ tab, onTab }: { tab?: string; onTab: (t: string)
       </div>
       <Tabs<PTab> value={t} onChange={onTab} tabs={[
         ['holdings', `股票持仓（${positions.length}）`], ['orders', `委托（可撤 ${open.length}）`], ['fills', `成交（${fills.length}）`], ['nonspot', '衍生品与固收'],
-        ['ledger', '资金流水'], ['performance', '盈亏分析'],
+        ['ledger', '资金流水'], ['performance', '盈亏分析'], ['journal', '交易日志'], ['tca', '成本分析'], ['compliance', '合规报告'], ['audit', '审计日志'], ['risk', '风控熔断'], ['stress', '压力测试'],
       ]} />
+      <ExportBar />
+      {t === 'journal' && <JournalTab />}
+      {t === 'tca' && <TcaTab />}
+      {t === 'compliance' && <ComplianceTab />}
+      {t === 'audit' && <AuditTab />}
+      {t === 'risk' && <RiskTab />}
+      {t === 'stress' && <StressTab />}
       {(t === 'ledger' || t === 'performance') && account &&
         <StatementView key={account.role + t} section={t} account={account} />}
 

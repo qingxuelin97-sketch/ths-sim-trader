@@ -18,14 +18,14 @@ from array import array
 from collections import deque
 
 from . import (accounts, agents, algos, book, career, chips, control, derivatives, funding, holders, live,
-               mainforce, market, profiles, quant_sys, radar, regulation, retail, roles, rules, universe)
+               mainforce, market, profiles, quant_sys, radar, regulation, retail, riskguard, roles, rules, universe)
 from .statement import Statement
 from .engine import SimEngine, WholeMarket, IndexBook, np
 
 VERSION = 3
 _TYPES = {cls.__name__: cls for cls in (
     SimEngine, Statement, accounts.Account, accounts.Holding, agents.UserAgent, agents.Institution,
-    career.CareerSystem, control.ControlBook,
+    career.CareerSystem, control.ControlBook, riskguard.RiskGuard,
     agents.QuantMM, agents.QuantAlpha, agents.HotMoney, algos.AlgoBook, book.LimitOrderBook,
     book.Order, chips.ChipDist, derivatives.DerivativesDesk, derivatives.FuturePos,
     derivatives.OptionPos, derivatives.ShortPos, funding.FundingPressureSystem,

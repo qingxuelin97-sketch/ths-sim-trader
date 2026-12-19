@@ -106,6 +106,9 @@ class Profile:
     alert_rules = None
     alert_seq = 0
     alert_history = None
+    audit_log = None     # 审计日志：委托、撤单、成交、拒单、风控、监管、强平……（按时间顺序，只追加）
+    audit_seq = 0
+    guard = None         # 账户熔断与紧急停止（riskguard.RiskGuard）
 
     def __init__(self, eng: "SimEngine", role_id: str, tier: int, capital: float) -> None:
         from .derivatives import DerivativesDesk
@@ -137,6 +140,22 @@ class Profile:
         self.algos = AlgoBook(eng, self)     # 条件单与算法单（每个身份账户各一本）
         from .career import CareerSystem
         self.career = CareerSystem(eng, self)  # 机构考核、季度目标、成就称号、随机事件
+
+    def audit(self, kind: str, summary: str, symbol: str = "", oid: Optional[int] = None,
+              level: str = "信息") -> None:
+        """Append one audit event (kept per account, newest last, 5000 at most)."""
+        from . import rules as R
+        if self.audit_log is None:
+            self.audit_log = deque(maxlen=5000)
+        self.audit_seq += 1
+        self.audit_log.append({"id": self.audit_seq, "date": self.eng.date, "time": R.clock_str(self.eng.t),
+                               "level": level, "kind": kind, "symbol": symbol, "oid": oid, "summary": summary})
+
+    def get_guard(self):
+        if self.guard is None:
+            from .riskguard import RiskGuard
+            self.guard = RiskGuard(self.eng, self)
+        return self.guard
 
     def get_career(self) -> "CareerSystem":
         if self.career is None:
