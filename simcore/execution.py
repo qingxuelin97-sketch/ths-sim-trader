@@ -28,7 +28,7 @@ def desk_list(eng, board, offset):
     return table
 
 
-def preview(eng, m, args):
+def preview(eng, m, args, *, participant=None):
     """Walk at most ten displayed levels. Never reserve funds, cancel, or submit."""
     direction = str(args.get("side", "BUY")).upper()
     kind = str(args.get("type", "LIMIT")).upper()
@@ -39,7 +39,8 @@ def preview(eng, m, args):
     raw = float(args.get("price") or 0)
     if not math.isfinite(raw) or (kind == "LIMIT" and (raw <= 0 or abs(raw * 100 - round(raw * 100)) > 1e-6)):
         raise ValueError("请填写有效价格，精确到分")
-    h = eng.user.holdings.get(m.sym)
+    account = eng.user if participant is None else participant.acct
+    h = account.holdings.get(m.sym)
     err = m._phase_accepts() or R.validate_qty(m.spec.board, m.spec.exchange, side, qty,
                                                h.sellable if h else 0, kind != "LIMIT")
     if err:
@@ -66,11 +67,13 @@ def preview(eng, m, args):
     if waiting and m.spec.exchange != "SZ":
         raise ValueError(f"有效价格范围 {max(m.dn, lo) / 100:.2f} – {min(m.up, hi) / 100:.2f}")
     fx = m.fx_rate
-    agent = eng.user_agents[m.sym]
+    agent = eng.user_agents[m.sym] if participant is None else participant
     amount = qty * limit * fx / 100
     reserve = amount * 1.0005 + (fx if m.is_us else agent.fees.commission_min)
-    if side == BUY and reserve > eng.user.free_cash + 1e-6:
+    if side == BUY and reserve > account.free_cash + 1e-6:
         raise ValueError("可用资金不足，已计入费用预留")
+    if participant is not None and side == BUY and qty > participant.capacity(eng, m, limit):
+        raise ValueError("超过参赛账户单股仓位上限")
     levels = 5 if kind in ("B5_IOC", "B5_TL") else 10
     taken = cost = 0
     taxes = 0.0
@@ -81,7 +84,7 @@ def preview(eng, m, args):
                 break
             before = taken
             for order in book.levels[-side][px]:
-                if order.owner == eng.user.aid:
+                if order.owner == account.aid:
                     continue
                 n = min(qty - taken, order.rem)
                 taken += n
@@ -99,7 +102,7 @@ def preview(eng, m, args):
     elif taken < qty:
         note = "余量挂单等待" if kind in ("LIMIT", "CP_BEST", "OWN_BEST") or (kind == "B5_TL" and taken) else "余量自动撤销"
         if kind == "FOK":
-            if book.available_to(side, limit, exclude_owner=eng.user.aid) < qty:
+            if book.available_to(side, limit, exclude_owner=account.aid) < qty:
                 taken = cost = touched = taxes = 0
                 note = "深度不足，整单撤销"
             else:
@@ -111,7 +114,8 @@ def preview(eng, m, args):
     commission = (max(fx if m.is_us else agent.fees.commission_min,
                       round(notional * (0.0002 if m.is_us else agent.fees.commission_rate), 2))
                   if taken else 0)
-    return {"symbol": m.sym, "role": eng.active_role, "qty": qty, "side": direction,
+    return {"symbol": m.sym, "role": eng.active_role if participant is None else participant.key,
+            "qty": qty, "side": direction,
             "price": limit / 100, "available": taken, "levels": touched, "note": note,
             "avg": round(average / 100, 4) if average else None,
             "slippage": round(side * (average / best - 1) * 10000, 2) if average and best else None,

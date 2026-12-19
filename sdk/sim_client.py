@@ -409,6 +409,65 @@ class ThsSimClient:
         r.raise_for_status()
         return r.json()
 
+    def get_arena_status(self) -> dict[str, Any]:
+        """模拟竞技场的当前排名。"""
+        r = self._client.get("/api/v1/arena/status")
+        r.raise_for_status()
+        return r.json()
+
+    def arena_toggle(self, bot_id: str, enabled: bool, symbol: Optional[str] = None) -> dict[str, Any]:
+        """明确启用或暂停参赛席位。all 仅指六个内置策略。"""
+        body = {"bot_id": bot_id, "enabled": enabled, "model_id": self.model_id}
+        if symbol is not None:
+            body["symbol"] = symbol
+        r = self._client.post("/api/v1/arena/toggle", json=body)
+        r.raise_for_status()
+        return r.json()
+
+    def arena_config(self, bot_id: str, *, aggressiveness: Optional[float] = None,
+                     max_position_pct: Optional[float] = None, focus_symbol: Optional[str] = None) -> dict[str, Any]:
+        body = {"bot_id": bot_id, "aggressiveness": aggressiveness, "max_position_pct": max_position_pct,
+                "focus_symbol": focus_symbol}
+        r = self._client.post("/api/v1/arena/config", json={k: v for k, v in body.items() if v is not None})
+        r.raise_for_status()
+        return r.json()
+
+    def arena_step(self) -> dict[str, Any]:
+        """仅触发已启用策略的决策，不改变模拟时钟。"""
+        r = self._client.post("/api/v1/arena/step", json={})
+        r.raise_for_status()
+        return r.json()
+
+    def arena_reset(self, bot_id: str) -> dict[str, Any]:
+        """重置指定席位的模拟资金与持仓。"""
+        r = self._client.post("/api/v1/arena/reset", params={"bot_id": bot_id})
+        r.raise_for_status()
+        return r.json()
+
+    def model_account(self) -> dict[str, Any]:
+        """仅返回外部模型的独立模拟账户。"""
+        return self.execute_tool("get_account", {})["result"]
+
+    def model_preview(self, symbol: str, side: str, quantity: int, price: Optional[float] = None,
+                      order_type: str = "LIMIT") -> dict[str, Any]:
+        args = {"symbol": symbol, "side": side, "quantity": quantity, "order_type": order_type}
+        if price is not None:
+            args["price"] = price
+        return self.execute_tool("preview_order_liquidity", args)["result"]
+
+    def model_order(self, symbol: str, side: str, quantity: int, *, epoch: int, client_order_id: str,
+                    price: Optional[float] = None, order_type: str = "LIMIT") -> dict[str, Any]:
+        """只提交模型席位的模拟委托。重试时复用原轮次和请求标识。"""
+        args = {"symbol": symbol, "side": side, "quantity": quantity, "order_type": order_type,
+                "epoch": epoch, "client_order_id": client_order_id}
+        if price is not None:
+            args["price"] = price
+        return self.execute_tool("place_order", args)["result"]
+
+    def model_cancel(self, order_id: int, *, epoch: int, client_order_id: str) -> dict[str, Any]:
+        return self.execute_tool("cancel_order", {"order_id": order_id, "epoch": epoch,
+                                                   "client_order_id": client_order_id})["result"]
+
     def screen_market(self, **filters: Any) -> dict[str, Any]:
         """执行机构级多因子实时条件选股器。"""
         r = self._client.post("/api/v1/market/screener", json=filters)
@@ -892,7 +951,7 @@ class ThsSimClient:
 
     def get_llm_tools(self) -> list[dict[str, Any]]:
         """获取标准 OpenAI / Gemini Function Calling Tool Schema。"""
-        r = self._client.get("/api/v1/agent/tools")
+        r = self._client.get("/api/v1/agent/tools", params={"model_id": self.model_id})
         r.raise_for_status()
         return r.json()["tools"]
 

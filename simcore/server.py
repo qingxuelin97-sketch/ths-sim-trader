@@ -299,6 +299,16 @@ def create_app(engine: Optional[SimEngine] = None, run_loop: bool = True) -> Fas
     async def api_x(method: str, request: Request) -> JSONResponse:
         from . import api as API
         args: dict[str, Any] = dict(request.query_params)
+        if method in ("arena", "agent"):
+            if request.method == "GET":
+                read = ("status", "history") if method == "arena" else ("tools", "observation", "logs")
+                if args.get("action", read[0]) not in read:
+                    raise HTTPException(405, "改变竞技场状态或执行工具须使用 POST")
+            else:
+                if args:
+                    raise HTTPException(400, "请把操作和参数放在同一份 JSON 请求体中")
+                args = await _paper_body(request)
+            return _paper(method, args)
         if method in ("trainer", "alerts") and request.method != "POST" and str(args.get("action", "status")).lower() not in ("status", "list", "history"):
             raise HTTPException(405, "修改操作须使用 POST")
         if request.method == "POST":
@@ -314,6 +324,72 @@ def create_app(engine: Optional[SimEngine] = None, run_loop: bool = True) -> Fas
             msg = str(exc)
             return JSONResponse({"ok": False, "err": msg}, status_code=404 if msg.startswith("未知接口") else 400)
         return JSONResponse(res)
+
+    # Keep the existing SDK's arena and function-calling paths. Both entry
+    # points share one dispatcher and the same in-memory simulation.
+    async def _paper_body(request: Request) -> dict[str, Any]:
+        if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+            raise HTTPException(415, "请使用 application/json")
+        try:
+            data = await request.json()
+        except ValueError:
+            raise HTTPException(400, "JSON 请求体无效") from None
+        if not isinstance(data, dict):
+            raise HTTPException(400, "请求体必须是 JSON 对象")
+        return data
+
+    def _paper(method: str, args: dict[str, Any]) -> JSONResponse:
+        from . import api as API
+        try:
+            return JSONResponse(API.call(eng(), method, args))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "err": str(exc)}, status_code=400)
+
+    @app.get("/api/v1/arena/status")
+    async def arena_status():
+        return _paper("arena", {"action": "status"})
+
+    @app.get("/api/v1/arena/history")
+    async def arena_history():
+        return _paper("arena", {"action": "history"})
+
+    @app.post("/api/v1/arena/toggle")
+    async def arena_toggle(request: Request):
+        args = await _paper_body(request)
+        return _paper("arena", {**args, "action": "toggle"})
+
+    @app.post("/api/v1/arena/config")
+    async def arena_config(request: Request):
+        args = await _paper_body(request)
+        return _paper("arena", {**args, "action": "config"})
+
+    @app.post("/api/v1/arena/step")
+    async def arena_step():
+        return _paper("arena", {"action": "step"})
+
+    @app.post("/api/v1/arena/reset")
+    async def arena_reset(request: Request, bot_id: Optional[str] = None):
+        data = await _paper_body(request) if await request.body() else {}
+        if bot_id and "bot_id" in data and data["bot_id"] != bot_id:
+            raise HTTPException(400, "重置目标不一致")
+        return _paper("arena", {"action": "reset", "bot_id": bot_id or data.get("bot_id", "all")})
+
+    @app.get("/api/v1/agent/tools")
+    async def agent_tools(model_id: Optional[str] = None):
+        return _paper("agent", {"action": "tools", "model_id": model_id})
+
+    @app.get("/api/v1/agent/observation/{symbol}")
+    async def agent_observation(symbol: str):
+        return _paper("agent", {"action": "observation", "symbol": symbol})
+
+    @app.get("/api/v1/agent/logs")
+    async def agent_logs(limit: int = 80):
+        return _paper("agent", {"action": "logs", "limit": limit})
+
+    @app.post("/api/v1/agent/execute")
+    async def agent_execute(request: Request):
+        args = await _paper_body(request)
+        return _paper("agent", {**args, "action": "execute"})
 
     @app.post("/api/deriv/action")
     async def api_deriv_action(body: dict[str, Any]) -> JSONResponse:

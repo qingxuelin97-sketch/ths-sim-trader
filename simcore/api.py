@@ -69,6 +69,11 @@ def _account(eng: "SimEngine", a: dict[str, Any]):
 
 
 def call(eng: "SimEngine", method: str, a: dict[str, Any]) -> Any:
+    if method == "arena":
+        return eng.get_arena().command(eng, a)
+    if method == "agent":
+        from .model_tools import request
+        return request(eng, a)
     if method == "risk":
         prof = _account(eng, a)
         g = prof.get_guard()

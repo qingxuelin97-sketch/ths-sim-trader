@@ -56,6 +56,14 @@ def _next_weekday(d: _dt.date) -> _dt.date:
 
 
 class SimEngine:
+    arena = None  # created on first use, also the default for pre-arena checkpoints
+
+    def get_arena(self):
+        if self.arena is None:
+            from .arena import Arena
+            self.arena = Arena()
+        return self.arena
+
     # game layer (class defaults also cover checkpoints written before it existed)
     control = None              # ControlBook: shareholder meetings and control contests
     game_events = True          # random events, including the market-wide black swan (fiction)
@@ -456,6 +464,8 @@ class SimEngine:
             prof.statement.sample(prof, close=True)
             prof.get_career().end_of_day()
         self.get_control().end_of_day()
+        if self.arena is not None:
+            self.arena.end_of_day(self)
         self.save()
         self.emit({"type": "close", "day": self.day_index, "date": self.date})
 
@@ -567,6 +577,8 @@ class SimEngine:
                     from .price_alerts import evaluate
                     evaluate(self, prof)
                 prof.get_guard().step()
+            if self.arena is not None:
+                self.arena.step(self)
             remaining -= h
             if R.phase(self.t) == "CONTINUOUS":
                 self._release_preopen()
@@ -630,6 +642,8 @@ class SimEngine:
         """Stocks that stay in full simulation while fast-forwarding: anything you hold or have orders in,
         an active AI main force, US stocks (not in the whole-market layer) and the stock on screen."""
         if self.l0 is None or sym not in self.l0.index:
+            return True
+        if self.arena is not None and self.arena.needs_quotes(self, sym):
             return True
         for prof in self.profiles.values():
             if prof.needs_quotes(sym):
@@ -835,6 +849,8 @@ class SimEngine:
 
     def _pinned(self, sym: str) -> bool:
         if sym in self._seed_syms or self.l0 is None or sym not in self.l0.index:
+            return True
+        if self.arena is not None and self.arena.needs_quotes(self, sym):
             return True
         for prof in self.profiles.values():
             if prof.needs_quotes(sym):
